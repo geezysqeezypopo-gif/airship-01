@@ -1,0 +1,2706 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bean Arena</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --panel: rgba(18, 24, 29, 0.78);
+      --ink: #f3f7fa;
+      --muted: #aab7c1;
+      --edge: rgba(255, 255, 255, 0.14);
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html,
+    body {
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      overflow: hidden;
+      background: #ffffff;
+      color: var(--ink);
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+
+    .shell {
+      display: grid;
+      grid-template-rows: auto 1fr;
+      gap: 10px;
+      width: 100%;
+      height: 100%;
+      padding: 14px;
+    }
+
+    .status {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      min-height: 40px;
+      padding: 8px 12px;
+      border: 1px solid var(--edge);
+      border-radius: 8px;
+      background: var(--panel);
+      backdrop-filter: blur(14px);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.22);
+      font-size: 13px;
+      line-height: 1.35;
+    }
+
+    .status strong {
+      color: #ffffff;
+      font-weight: 700;
+    }
+
+    .status span {
+      color: var(--muted);
+    }
+
+    .status .ok {
+      color: #7ef0c1;
+    }
+
+    .stage {
+      display: grid;
+      place-items: center;
+      min-height: 0;
+    }
+
+    canvas {
+      display: block;
+      width: min(100%, calc((100vh - 82px) * 1.6667));
+      max-height: calc(100vh - 82px);
+      aspect-ratio: 5 / 3;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      border-radius: 8px;
+      background: #ffffff;
+      box-shadow: 0 24px 80px rgba(0, 0, 0, 0.38);
+      cursor: crosshair;
+      touch-action: none;
+    }
+
+    @media (max-width: 760px) {
+      .shell {
+        padding: 8px;
+      }
+
+      .status {
+        align-items: flex-start;
+        flex-direction: column;
+        gap: 4px;
+        font-size: 12px;
+      }
+
+      canvas {
+        width: 100%;
+        max-height: calc(100vh - 104px);
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <div class="status" aria-live="polite">
+      <div><strong>P1/P2</strong> <span>Controller only for now: pad 1 controls P1, pad 2 controls P2. LS move/climb, RS aim, LT grab, RT fire.</span></div>
+      <div><strong>Controls</strong> <span id="padStatus">Connect controllers. Circle/B toggles prone, D-pad holsters, Y/Triangle pickup/drop, RB throw, X reload.</span></div>
+    </div>
+    <div class="stage">
+      <canvas id="game" width="1500" height="900" aria-label="Two player platformer arena game"></canvas>
+    </div>
+  </main>
+
+  <script>
+    (() => {
+      "use strict";
+
+      const canvas = document.getElementById("game");
+      const ctx = canvas.getContext("2d");
+      const padStatus = document.getElementById("padStatus");
+
+      const W = canvas.width;
+      const H = canvas.height;
+      const keys = new Set();
+      const pressedKeys = new Set();
+      const mouse = { x: W * 0.34, y: H * 0.45, down: false, pressed: false, aim: false };
+      const deadZone = 0.18;
+      const controllerOnly = true;
+
+      const physics = {
+        gravity: 2400,
+        moveAccel: 5200,
+        maxSpeed: 410,
+        friction: 0.82,
+        airFriction: 0.96,
+        jumpSpeed: 880
+      };
+
+      const weaponDefs = {
+        pistol: {
+          label: "Pistol",
+          color: "#ff6f7d",
+          mag: 12,
+          reload: 0.85,
+          speed: 1040,
+          damage: 1,
+          size: { w: 46, h: 15 }
+        },
+        rifle: {
+          label: "Hunting Rifle",
+          color: "#b98bff",
+          mag: 5,
+          reload: 1.15,
+          speed: 1320,
+          damage: 2,
+          bolt: 0.6,
+          size: { w: 72, h: 13 }
+        },
+        shotgun: {
+          label: "Shotgun",
+          color: "#ffb452",
+          mag: 4,
+          shellTime: 0.55,
+          pump: 1.0,
+          speed: 880,
+          pelletLife: 0.36,
+          size: { w: 66, h: 17 }
+        }
+      };
+
+      const weaponOrder = ["pistol", "rifle", "shotgun"];
+      const platforms = [
+        { x: 0, y: 835, w: W, h: 65, kind: "floor" },
+        { x: 82, y: 650, w: 305, h: 28 },
+        { x: 548, y: 575, w: 360, h: 28 },
+        { x: 1110, y: 650, w: 305, h: 28 },
+        { x: 170, y: 420, w: 280, h: 26 },
+        { x: 1050, y: 420, w: 280, h: 26 },
+        { x: 608, y: 288, w: 284, h: 24 },
+        { x: 712, y: 742, w: 42, h: 93, kind: "wall" },
+        { x: 820, y: 482, w: 34, h: 93, kind: "wall" },
+        { x: 344, y: 342, w: 34, h: 78, kind: "wall" },
+        { x: 1122, y: 342, w: 34, h: 78, kind: "wall" }
+      ];
+      const ladders = [
+        { x: 26, y: 628, w: 52, h: 207 },
+        { x: 912, y: 553, w: 52, h: 282 },
+        { x: 1419, y: 628, w: 52, h: 207 },
+        { x: 114, y: 398, w: 52, h: 252 },
+        { x: 1334, y: 398, w: 52, h: 252 },
+        { x: 552, y: 266, w: 52, h: 309 }
+      ];
+
+      const pickups = [];
+      const bullets = [];
+      const impacts = [];
+      const enemies = [];
+      const zombies = [];
+      let pickupTimer = 0;
+      let pickupSerial = 0;
+      let enemyTimer = 30;
+      let zombieTimer = 4;
+      let zombieSerial = 0;
+
+      function makePlayer(config) {
+        return {
+          name: config.name,
+          x: config.x,
+          y: config.y,
+          spawnX: config.x,
+          spawnY: config.y,
+          vx: 0,
+          vy: 0,
+          mass: 8,
+          w: 64,
+          h: 92,
+          grounded: false,
+          jumpHeld: false,
+          grabHeld: false,
+          fireHeld: false,
+          reloadHeld: false,
+          dropHeld: false,
+          throwHeld: false,
+          holsterBackHeld: false,
+          holsterSideHeld: false,
+          proneHeld: false,
+          prone: false,
+          aim: config.aim,
+          visualAim: config.aim,
+          restAim: config.aim,
+          lookAngle: config.aim,
+          visualLookAngle: config.aim,
+          facing: Math.cos(config.aim) >= 0 ? 1 : -1,
+          lean: 0,
+          highlightedPickup: null,
+          grabAnchor: null,
+          onLadder: false,
+          ladderExitTimer: 0,
+          proneT: 0,
+          proneDir: Math.cos(config.aim) >= 0 ? 1 : -1,
+          reachT: 0,
+          reachLeft: null,
+          reachRight: null,
+          handPhase: 0,
+          actionTimer: 0,
+          aimHeld: false,
+          aimBlend: 0,
+          hitMarks: [],
+          maxHealth: 100,
+          health: 100,
+          dead: false,
+          ragdoll: null,
+          color: config.color,
+          trim: config.trim,
+          dark: config.dark,
+          glow: config.glow,
+          weapon: null,
+          backWeapon: null,
+          sideWeapon: null
+        };
+      }
+
+      const players = [
+        makePlayer({
+          name: "P1",
+          x: 286,
+          y: 310,
+          aim: 0,
+          color: "#f4c64e",
+          trim: "#fff0a8",
+          dark: "#9b6924",
+          glow: "rgba(244, 198, 78, 0.22)"
+        }),
+        makePlayer({
+          name: "P2",
+          x: 1150,
+          y: 310,
+          aim: Math.PI,
+          color: "#52d3c1",
+          trim: "#bffbf1",
+          dark: "#1e7772",
+          glow: "rgba(82, 211, 193, 0.22)"
+        })
+      ];
+
+      window.addEventListener("keydown", (event) => {
+        if (!keys.has(event.code)) pressedKeys.add(event.code);
+        keys.add(event.code);
+        if (["KeyA", "KeyD", "KeyW", "KeyS", "KeyE", "KeyR", "KeyQ", "KeyT", "KeyG", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Space", "Backspace", "PageUp", "PageDown"].includes(event.code)) {
+          event.preventDefault();
+        }
+      });
+
+      window.addEventListener("keyup", (event) => {
+        keys.delete(event.code);
+      });
+
+      canvas.addEventListener("mousemove", (event) => {
+        const rect = canvas.getBoundingClientRect();
+        mouse.x = ((event.clientX - rect.left) / rect.width) * W;
+        mouse.y = ((event.clientY - rect.top) / rect.height) * H;
+      });
+
+      canvas.addEventListener("contextmenu", (event) => event.preventDefault());
+
+      canvas.addEventListener("mousedown", (event) => {
+        if (event.button === 0) {
+          mouse.down = true;
+          mouse.pressed = true;
+        }
+        if (event.button === 2) mouse.aim = true;
+      });
+
+      window.addEventListener("mouseup", (event) => {
+        if (event.button === 0) mouse.down = false;
+        if (event.button === 2) mouse.aim = false;
+      });
+
+      window.addEventListener("gamepadconnected", refreshGamepadStatus);
+      window.addEventListener("gamepaddisconnected", refreshGamepadStatus);
+
+      function refreshGamepadStatus() {
+        const pads = connectedGamepads();
+        if (pads.length) {
+          padStatus.innerHTML = `<span class="ok">${pads.length} gamepad${pads.length > 1 ? "s" : ""} connected</span> - P1 uses pad 1, P2 uses pad 2 when available. D-pad holsters, LT grab/aim, RT fire`;
+        } else {
+          padStatus.textContent = "Connect controllers: pad 1 controls P1, pad 2 controls P2. Keyboard and mouse are temporarily disabled.";
+        }
+      }
+
+      function connectedGamepads() {
+        const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+        return Array.from(pads).filter((pad) => pad && pad.connected);
+      }
+
+      function getGamepad(index) {
+        return connectedGamepads()[index] || null;
+      }
+
+      function axis(value) {
+        return Math.abs(value) > deadZone ? value : 0;
+      }
+
+      function readInput(player, index) {
+        const pad = getGamepad(index);
+        if (pad) {
+          return readGamepadInput(player, pad);
+        }
+
+        if (controllerOnly) return neutralInput(player);
+
+        if (index === 0) {
+          const move = (keys.has("KeyD") ? 1 : 0) - (keys.has("KeyA") ? 1 : 0);
+          const center = playerCenter(player);
+          const aim = Math.atan2(mouse.y - center.y, mouse.x - center.x);
+          return {
+            move,
+            climb: (keys.has("KeyS") ? 1 : 0) - (keys.has("KeyW") ? 1 : 0),
+            aim,
+            aimActive: true,
+            jump: keys.has("KeyW"),
+            grab: mouse.aim,
+            grabPressed: pressedKeys.has("KeyE") && !player.weapon,
+            fire: mouse.down,
+            firePressed: mouse.pressed,
+            reload: keys.has("KeyR"),
+            reloadPressed: pressedKeys.has("KeyR"),
+            drop: keys.has("KeyE"),
+            dropPressed: pressedKeys.has("KeyE") && Boolean(player.weapon),
+            throw: keys.has("KeyQ"),
+            throwPressed: pressedKeys.has("KeyQ") && Boolean(player.weapon),
+            holsterBack: keys.has("KeyT"),
+            holsterBackPressed: pressedKeys.has("KeyT"),
+            holsterSide: keys.has("KeyG"),
+            holsterSidePressed: pressedKeys.has("KeyG")
+          };
+        }
+
+        const aimX = (keys.has("KeyL") ? 1 : 0) - (keys.has("KeyJ") ? 1 : 0);
+        const aimY = (keys.has("KeyK") ? 1 : 0) - (keys.has("KeyI") ? 1 : 0);
+        return {
+          move: (keys.has("ArrowRight") ? 1 : 0) - (keys.has("ArrowLeft") ? 1 : 0),
+          climb: (keys.has("ArrowDown") ? 1 : 0) - (keys.has("ArrowUp") ? 1 : 0),
+          aim: aimX || aimY ? Math.atan2(aimY, aimX) : player.aim,
+          aimActive: Boolean(aimX || aimY),
+          jump: keys.has("ArrowUp"),
+          grab: keys.has("ShiftRight") || keys.has("ShiftLeft"),
+          grabPressed: pressedKeys.has("Backspace") && !player.weapon,
+          fire: keys.has("Space"),
+          firePressed: pressedKeys.has("Space"),
+          reload: keys.has("Enter"),
+          reloadPressed: pressedKeys.has("Enter"),
+          drop: keys.has("Backspace"),
+          dropPressed: pressedKeys.has("Backspace") && Boolean(player.weapon),
+          throw: keys.has("Delete"),
+          throwPressed: pressedKeys.has("Delete") && Boolean(player.weapon),
+          holsterBack: keys.has("PageUp"),
+          holsterBackPressed: pressedKeys.has("PageUp"),
+          holsterSide: keys.has("PageDown"),
+          holsterSidePressed: pressedKeys.has("PageDown")
+        };
+      }
+
+      function neutralInput(player) {
+        return {
+          move: 0,
+          climb: 0,
+          aim: player.aim,
+          aimActive: false,
+          jump: false,
+          grab: false,
+          grabPressed: false,
+          fire: false,
+          firePressed: false,
+          reload: false,
+          reloadPressed: false,
+          drop: false,
+          dropPressed: false,
+          throw: false,
+          throwPressed: false,
+          holsterBack: false,
+          holsterBackPressed: false,
+          holsterSide: false,
+          holsterSidePressed: false,
+          prone: false,
+          pronePressed: false
+        };
+      }
+
+      function readGamepadInput(player, pad) {
+        const lx = axis(pad.axes[0] || 0);
+        const ly = axis(pad.axes[1] || 0);
+        const rx = pad.axes[2] || 0;
+        const ry = pad.axes[3] || 0;
+        const trigger = buttonValue(pad, 7);
+        const grab = buttonValue(pad, 6) > 0.35;
+        const item = buttonDown(pad, 3);
+        const throwButton = buttonDown(pad, 5);
+        const reload = buttonDown(pad, 2);
+        const proneButton = buttonDown(pad, 1);
+        const dpadUp = buttonDown(pad, 12);
+        const dpadDown = buttonDown(pad, 13);
+        const aimActive = Math.hypot(rx, ry) > 0.28;
+        const aim = aimActive ? Math.atan2(ry, rx) : player.aim;
+        return {
+          move: Math.abs(lx) > deadZone ? lx : 0,
+          climb: Math.abs(ly) > deadZone ? ly : 0,
+          aim,
+          aimActive,
+          jump: buttonDown(pad, 0),
+          grab,
+          grabPressed: item && !player.dropHeld && !player.weapon,
+          fire: trigger > 0.35,
+          firePressed: trigger > 0.35 && !player.fireHeld,
+          reload,
+          reloadPressed: reload && !player.reloadHeld,
+          drop: item,
+          dropPressed: item && !player.dropHeld && Boolean(player.weapon),
+          throw: throwButton,
+          throwPressed: throwButton && !player.throwHeld && Boolean(player.weapon),
+          holsterBack: dpadUp,
+          holsterBackPressed: dpadUp && !player.holsterBackHeld,
+          holsterSide: dpadDown,
+          holsterSidePressed: dpadDown && !player.holsterSideHeld,
+          prone: proneButton,
+          pronePressed: proneButton && !player.proneHeld
+        };
+      }
+
+      function gamepadHasInput(pad) {
+        const axesActive = pad.axes.some((value) => Math.abs(value) > 0.24);
+        const buttonsActive = pad.buttons.some((button) => button && (button.pressed || button.value > 0.35));
+        return axesActive || buttonsActive;
+      }
+
+      function buttonDown(pad, index) {
+        return Boolean(pad.buttons[index] && pad.buttons[index].pressed);
+      }
+
+      function buttonValue(pad, index) {
+        return pad.buttons[index] ? pad.buttons[index].value : 0;
+      }
+
+      function playerCenter(player) {
+        return {
+          x: player.x + player.w / 2,
+          y: player.y + player.h / 2
+        };
+      }
+
+      function leanPoint(player, point, amount = 1) {
+        const pivot = {
+          x: player.x + player.w / 2,
+          y: player.y + player.h
+        };
+        const angle = player.lean * amount;
+        const dx = point.x - pivot.x;
+        const dy = point.y - pivot.y;
+        const cos = Math.cos(angle);
+        const sin = Math.sin(angle);
+        return {
+          x: pivot.x + dx * cos - dy * sin,
+          y: pivot.y + dx * sin + dy * cos
+        };
+      }
+
+      function playerOnLadder(player) {
+        if (player.ladderExitTimer > 0) return null;
+        const box = {
+          x: player.x + 24,
+          y: player.y + 32,
+          w: player.w - 48,
+          h: player.h - 18
+        };
+        for (const ladder of ladders) {
+          const feet = player.y + player.h;
+          const centerX = player.x + player.w / 2;
+          if (feet < ladder.y + 26) continue;
+          if (centerX < ladder.x - 8 || centerX > ladder.x + ladder.w + 8) continue;
+          if (overlaps(box, ladder)) return ladder;
+        }
+        return null;
+      }
+
+      function updatePlatformGrab(player, input, dt) {
+        if (!input.grab || player.weapon) {
+          player.grabAnchor = null;
+          return;
+        }
+
+        if (!player.grabAnchor) {
+          player.grabAnchor = findGrabAnchor(player);
+        } else {
+          const center = playerCenter(player);
+          const anchor = grabAnchorPoint(player.grabAnchor);
+          if (!anchor || Math.hypot(anchor.x - center.x, anchor.y - center.y) > 178) {
+            player.grabAnchor = null;
+          }
+        }
+
+        if (!player.grabAnchor) return;
+        const center = playerCenter(player);
+        const anchor = grabAnchorPoint(player.grabAnchor);
+        if (!anchor) return;
+        const dx = anchor.x - center.x;
+        const dy = anchor.y - center.y;
+        const distance = Math.hypot(dx, dy) || 1;
+        const pull = clamp((distance - 74) * 7.2, -80, 620);
+        player.vx += (dx / distance) * pull * dt;
+        player.vy += (dy / distance) * pull * dt;
+        if (input.aimActive) {
+          player.vx -= Math.cos(input.aim) * 390 * dt;
+          player.vy -= Math.sin(input.aim) * 610 * dt;
+        }
+        player.vx *= Math.pow(0.72, dt);
+        player.vy *= Math.pow(0.62, dt);
+
+        if (player.grabAnchor.kind === "player" && player.grabAnchor.player && !player.grabAnchor.player.dead) {
+          player.grabAnchor.player.vx -= (dx / distance) * pull * dt * 0.42;
+          player.grabAnchor.player.vy -= (dy / distance) * pull * dt * 0.24;
+        }
+
+        if (distance > 150) {
+          player.vx *= 0.86;
+          player.vy *= 0.86;
+        }
+      }
+
+      function findGrabAnchor(player) {
+        const points = [];
+        const hands = handPositions(player);
+        points.push({ x: hands.left.x, y: hands.left.y, r: 20 });
+        points.push({ x: hands.right.x, y: hands.right.y, r: 20 });
+
+        let best = null;
+        let bestDistance = Infinity;
+        for (const point of points) {
+          for (const platform of platforms) {
+            const anchor = closestPointOnBox(point.x, point.y, platform);
+            const distance = Math.hypot(point.x - anchor.x, point.y - anchor.y);
+            if (distance < point.r + 10 && distance < bestDistance) {
+              bestDistance = distance;
+              best = { kind: "platform", x: anchor.x, y: anchor.y };
+            }
+          }
+
+          for (const other of players) {
+            if (other === player || other.dead) continue;
+            const box = playerFullBox(other);
+            const anchor = closestPointOnBox(point.x, point.y, box);
+            const distance = Math.hypot(point.x - anchor.x, point.y - anchor.y);
+            if (distance < point.r + 10 && distance < bestDistance) {
+              bestDistance = distance;
+              best = { kind: "player", player: other, offsetX: anchor.x - other.x, offsetY: anchor.y - other.y };
+            }
+          }
+        }
+        return best;
+      }
+
+      function grabAnchorPoint(anchor) {
+        if (!anchor) return null;
+        if (anchor.kind === "player") {
+          if (!anchor.player || anchor.player.dead) return null;
+          return {
+            x: anchor.player.x + anchor.offsetX,
+            y: anchor.player.y + anchor.offsetY
+          };
+        }
+        return { x: anchor.x, y: anchor.y };
+      }
+
+      function closestPointOnBox(x, y, box) {
+        return {
+          x: clamp(x, box.x, box.x + box.w),
+          y: clamp(y, box.y, box.y + box.h)
+        };
+      }
+
+      function updatePlayer(player, input, dt) {
+        player.handPhase += dt * (Math.abs(player.vx) > 35 ? 9.5 : 4.2);
+        player.actionTimer = Math.max(0, player.actionTimer - dt);
+        player.ladderExitTimer = Math.max(0, player.ladderExitTimer - dt);
+        updateHitMarks(player, dt);
+
+        if (player.dead) {
+          updateRagdoll(player, dt);
+          return;
+        }
+
+        if (input.aimActive || player.weapon || input.grab || input.fire || player.actionTimer > 0) {
+          player.lookAngle = input.aim;
+        }
+
+        if (player.weapon || input.grab || input.fire || player.actionTimer > 0) {
+          player.aim = input.aim;
+        }
+
+        if (Math.abs(Math.cos(player.lookAngle)) > 0.12) {
+          player.facing = Math.cos(player.lookAngle) >= 0 ? 1 : -1;
+        }
+
+        if (input.pronePressed && player.grounded) {
+          player.prone = !player.prone;
+          if (Math.abs(input.move) > 0.05) {
+            player.proneDir = input.move > 0 ? 1 : -1;
+          } else if (Math.abs(player.lean) > 0.03) {
+            player.proneDir = player.lean > 0 ? 1 : -1;
+          } else {
+            player.proneDir = player.facing;
+          }
+        }
+
+        const moveScale = player.prone ? 0.42 : 1;
+        if (Math.abs(input.move) > 0.05) {
+          player.vx += input.move * physics.moveAccel * moveScale * dt;
+          player.restAim = input.move > 0 ? 0 : Math.PI;
+          if (!input.aimActive && !player.weapon) {
+            player.facing = input.move > 0 ? 1 : -1;
+            player.lookAngle = player.restAim;
+          }
+          if (player.weapon && !input.aimActive) {
+            player.aim = player.restAim;
+            player.lookAngle = player.restAim;
+            player.facing = input.move > 0 ? 1 : -1;
+          }
+        } else {
+          player.vx *= player.grounded ? physics.friction : physics.airFriction;
+        }
+
+        const targetLean = clamp(input.move, -1, 1) * (player.prone ? 0.08 : 0.18);
+        player.lean += (targetLean - player.lean) * Math.min(1, dt * 9);
+        const proneTarget = player.prone ? 1 : 0;
+        player.proneT += (proneTarget - player.proneT) * Math.min(1, dt * 7);
+
+        player.vx = clamp(player.vx, -physics.maxSpeed * (player.prone ? 0.45 : 1), physics.maxSpeed * (player.prone ? 0.45 : 1));
+        player.visualAim = approachAngle(player.visualAim, player.aim, dt * 14);
+        player.visualLookAngle = approachAngle(player.visualLookAngle, player.lookAngle, dt * 12);
+        player.grabHeld = input.grab;
+        const ladder = player.ladderExitTimer > 0 ? null : playerOnLadder(player);
+        player.onLadder = ladder;
+        updatePlatformGrab(player, input, dt);
+
+        if (ladder) {
+          if (Math.abs(input.climb) > 0.08) {
+            player.vy = input.climb * 235;
+            player.grounded = false;
+          } else if (!player.grabAnchor) {
+            player.vy = 0;
+          }
+        }
+
+        const climbingLadder = player.onLadder && Math.abs(input.climb) > 0.08;
+        if (input.jump && (player.grounded || player.onLadder) && !player.jumpHeld && !climbingLadder) {
+          player.vy = -physics.jumpSpeed;
+          player.grounded = false;
+          player.grabAnchor = null;
+        }
+        player.jumpHeld = input.jump;
+
+        if (!player.onLadder) {
+          player.vy += physics.gravity * dt * (player.grabAnchor ? 0.35 : player.onLadder ? 0.18 : 1);
+        }
+        player.x += player.vx * dt;
+        collideHorizontal(player);
+
+        player.y += player.vy * dt;
+        player.grounded = false;
+        collideVertical(player);
+        if (ladder && player.y + player.h <= ladder.y + 14 && player.vy <= 0) {
+          player.ladderExitTimer = 0.38;
+          player.onLadder = null;
+        }
+
+        updateReachAndHighlight(player, dt);
+        if (input.holsterBackPressed) toggleBackHolster(player);
+        if (input.holsterSidePressed) toggleSideHolster(player);
+        if (input.throwPressed && player.weapon) throwWeapon(player);
+        if (input.dropPressed && player.weapon) dropWeapon(player);
+        if (input.grabPressed) tryPickup(player);
+        updateWeapon(player, input, dt);
+
+        player.grabHeld = input.grab;
+        player.aimHeld = input.grab;
+        player.aimBlend += ((input.grab ? 1 : 0) - player.aimBlend) * Math.min(1, dt * 10);
+        player.fireHeld = input.fire;
+        player.reloadHeld = input.reload;
+        player.dropHeld = input.drop;
+        player.throwHeld = input.throw;
+        player.holsterBackHeld = input.holsterBack;
+        player.holsterSideHeld = input.holsterSide;
+        player.proneHeld = input.prone;
+
+        if (player.y > H + 220) {
+          player.x = player.spawnX;
+          player.y = player.spawnY;
+          player.vx = 0;
+          player.vy = 0;
+        }
+      }
+
+      function updateWeapon(player, input, dt) {
+        const weapon = player.weapon;
+        if (!weapon) {
+          if (input.firePressed) {
+            player.actionTimer = 0.16;
+            player.aim = input.aim;
+          }
+          return;
+        }
+
+        weapon.cooldown = Math.max(0, weapon.cooldown - dt);
+        weapon.reloadTimer = Math.max(0, weapon.reloadTimer - dt);
+        weapon.pumpTimer = Math.max(0, weapon.pumpTimer - dt);
+        weapon.recoil = Math.max(0, weapon.recoil - dt * 95);
+        weapon.blockOffset = Math.max(0, weapon.blockOffset - dt * 34);
+
+        if (weapon.reloadMode === "mag" && weapon.reloadTimer === 0) {
+          weapon.ammo = weapon.def.mag;
+          weapon.reloadMode = "";
+        }
+
+        if (weapon.reloadMode === "shells" && weapon.reloadTimer === 0) {
+          weapon.ammo = Math.min(weapon.def.mag, weapon.ammo + 1);
+          if (weapon.ammo < weapon.def.mag) {
+            weapon.reloadTimer = weapon.def.shellTime;
+          } else {
+            weapon.reloadMode = "";
+          }
+        }
+
+        if (input.reloadPressed && weapon.ammo < weapon.def.mag && !weapon.reloadMode) {
+          if (weapon.type === "shotgun") {
+            weapon.reloadMode = "shells";
+            weapon.reloadTimer = weapon.def.shellTime;
+          } else {
+            weapon.reloadMode = "mag";
+            weapon.reloadTimer = weapon.def.reload;
+          }
+        }
+
+        if (weapon.type === "shotgun" && weapon.pumpQueued && weapon.pumpTimer === 0) {
+          weapon.pumpQueued = false;
+          fireWeapon(player, weapon);
+          return;
+        }
+
+        if (!input.firePressed) return;
+
+        player.actionTimer = 0.2;
+        player.aim = input.aim;
+
+        if (weapon.type === "shotgun" && weapon.reloadMode === "shells") {
+          weapon.reloadMode = "";
+          weapon.reloadTimer = 0;
+          weapon.pumpQueued = true;
+          weapon.pumpTimer = weapon.def.pump;
+          return;
+        }
+
+        if (weapon.cooldown === 0 && weapon.reloadMode === "" && weapon.pumpTimer === 0) {
+          fireWeapon(player, weapon);
+        }
+      }
+
+      function fireWeapon(player, weapon) {
+        if (weapon.ammo <= 0) return;
+
+        weapon.ammo--;
+        weapon.flash = 0.08;
+        weapon.recoil = weapon.type === "shotgun" ? 30 : weapon.type === "rifle" ? 24 : 14;
+        player.actionTimer = 0.18;
+        player.vx -= Math.cos(player.aim) * (weapon.type === "shotgun" ? 120 : weapon.type === "rifle" ? 90 : 48);
+        player.vy -= Math.sin(player.aim) * (weapon.type === "shotgun" ? 48 : weapon.type === "rifle" ? 34 : 18);
+
+        const origin = muzzlePoint(player);
+        if (weapon.type === "shotgun") {
+          for (let i = -2; i <= 2; i++) {
+            spawnBullet(origin, player.aim + i * 0.13, weapon.def.speed * randomRange(0.86, 1.08), weapon.def.pelletLife, true, weapon.def.color, player, weapon.type);
+          }
+          weapon.pumpTimer = weapon.def.pump;
+          return;
+        }
+
+        spawnBullet(origin, player.aim, weapon.def.speed, 0.95, false, weapon.def.color, player, weapon.type);
+        if (weapon.type === "rifle") weapon.cooldown = weapon.def.bolt;
+      }
+
+      function spawnBullet(origin, angle, speed, life, pellet, color, owner, weaponType) {
+        bullets.push({
+          x: origin.x,
+          y: origin.y,
+          originX: origin.x,
+          originY: origin.y,
+          prevX: origin.x,
+          prevY: origin.y,
+          vx: Math.cos(angle) * speed,
+          vy: Math.sin(angle) * speed,
+          life,
+          maxLife: life,
+          pellet,
+          color,
+          owner,
+          weaponType,
+          age: 0
+        });
+      }
+
+      function updateBullets(dt) {
+        for (let i = bullets.length - 1; i >= 0; i--) {
+          const bullet = bullets[i];
+          bullet.prevX = bullet.x;
+          bullet.prevY = bullet.y;
+          bullet.x += bullet.vx * dt;
+          bullet.y += bullet.vy * dt;
+          bullet.age += dt;
+          bullet.life -= dt;
+          const impact = bulletImpacted(bullet);
+          if (impact) handleBulletImpact(bullet, impact);
+          if (bullet.life <= 0 || bullet.x < -40 || bullet.x > W + 40 || bullet.y < -40 || bullet.y > H + 40 || impact) {
+            bullets.splice(i, 1);
+          }
+        }
+      }
+
+      function updateImpacts(dt) {
+        for (let i = impacts.length - 1; i >= 0; i--) {
+          const puff = impacts[i];
+          puff.x += puff.vx * dt;
+          puff.y += puff.vy * dt;
+          puff.vy -= 14 * dt;
+          puff.life -= dt;
+          if (puff.life <= 0) impacts.splice(i, 1);
+        }
+      }
+
+      function updateEnemies(dt) {
+        enemyTimer -= dt;
+        if (enemyTimer <= 0) {
+          spawnEnemy();
+          enemyTimer = 30;
+        }
+
+        for (let i = enemies.length - 1; i >= 0; i--) {
+          const enemy = enemies[i];
+          const target = nearestLivingPlayer(enemy.x, enemy.y);
+          if (target) {
+            const targetCenter = playerCenter(target);
+            const dx = targetCenter.x - enemy.x;
+            const dy = targetCenter.y - enemy.y;
+            const distance = Math.hypot(dx, dy) || 1;
+            enemy.vx += (dx / distance) * 360 * dt;
+            enemy.vy += (dy / distance) * 300 * dt;
+            enemy.aim = Math.atan2(dy, dx);
+            enemy.shootTimer -= dt;
+            if (enemy.shootTimer <= 0 && distance < 760) {
+              const origin = {
+                x: enemy.x,
+                y: enemy.y + enemy.r + 16
+              };
+              spawnBullet(origin, enemy.aim, 560, 1.45, false, "#d74242", enemy, "enemy");
+              enemy.shootTimer = randomRange(1.2, 1.8);
+            }
+          }
+
+          enemy.vx = clamp(enemy.vx, -180, 180) * Math.pow(0.84, dt);
+          enemy.vy = clamp(enemy.vy, -150, 150) * Math.pow(0.84, dt);
+          enemy.x += enemy.vx * dt;
+          enemy.y += enemy.vy * dt;
+          enemy.x = clamp(enemy.x, 80, W - 80);
+          enemy.y = clamp(enemy.y, 80, H - 260);
+
+          if (enemy.health <= 0) {
+            spawnSmoke(enemy.x, enemy.y, 14);
+            enemies.splice(i, 1);
+          }
+        }
+      }
+
+      function spawnEnemy() {
+        const side = Math.random() > 0.5 ? 1 : -1;
+        enemies.push({
+          x: side > 0 ? W - 90 : 90,
+          y: randomRange(110, 260),
+          vx: -side * 80,
+          vy: 0,
+          r: 26,
+          health: 60,
+          aim: side > 0 ? Math.PI : 0,
+          shootTimer: 1.2
+        });
+      }
+
+      function makeZombie(side) {
+        const x = side < 0 ? -82 : W + 18;
+        return {
+          name: `Z${++zombieSerial}`,
+          x,
+          y: H - 190,
+          spawnX: x,
+          spawnY: H - 190,
+          vx: side < 0 ? 70 : -70,
+          vy: 0,
+          mass: 8.5,
+          isZombie: true,
+          w: 64,
+          h: 92,
+          grounded: false,
+          dead: false,
+          health: 70,
+          maxHealth: 70,
+          facing: side < 0 ? 1 : -1,
+          aim: side < 0 ? 0 : Math.PI,
+          visualAim: side < 0 ? 0 : Math.PI,
+          lookAngle: side < 0 ? 0 : Math.PI,
+          visualLookAngle: side < 0 ? 0 : Math.PI,
+          lean: 0,
+          ladderExitTimer: 0,
+          proneT: 0,
+          proneDir: side < 0 ? 1 : -1,
+          handPhase: 0,
+          hitMarks: [],
+          color: "#315f2f",
+          trim: "#6f9f55",
+          dark: "#173619",
+          glow: "rgba(49, 95, 47, 0.18)",
+          target: null,
+          grabTarget: null
+        };
+      }
+
+      function updateZombies(dt) {
+        zombieTimer -= dt;
+        if (zombieTimer <= 0 && zombies.length < 7) {
+          spawnZombie();
+          zombieTimer = randomRange(5.5, 9);
+        }
+
+        for (let i = zombies.length - 1; i >= 0; i--) {
+          const zombie = zombies[i];
+          zombie.ladderExitTimer = Math.max(0, zombie.ladderExitTimer - dt);
+          zombie.handPhase += dt * 5;
+          updateHitMarks(zombie, dt);
+          zombie.target = nearestLivingPlayer(zombie.x + zombie.w / 2, zombie.y + zombie.h / 2);
+
+          if (zombie.target) {
+            const targetCenter = playerCenter(zombie.target);
+            const center = playerCenter(zombie);
+            const dx = targetCenter.x - center.x;
+            const dy = targetCenter.y - center.y;
+            const distance = Math.hypot(dx, dy) || 1;
+            zombie.facing = dx >= 0 ? 1 : -1;
+            zombie.aim = Math.atan2(dy, dx);
+            zombie.visualAim = approachAngle(zombie.visualAim, zombie.aim, dt * 8);
+            zombie.lookAngle = zombie.aim;
+            zombie.visualLookAngle = approachAngle(zombie.visualLookAngle, zombie.lookAngle, dt * 8);
+
+            const ladder = chooseZombieLadder(zombie, zombie.target);
+            if (ladder) {
+              const ladderCenter = ladder.x + ladder.w / 2;
+              zombie.vx += clamp(ladderCenter - center.x, -1, 1) * physics.moveAccel * 0.45 * dt;
+              if (Math.abs(ladderCenter - center.x) < 38 && targetCenter.y < center.y - 45) {
+                zombie.vy = -185;
+                zombie.grounded = false;
+              }
+            } else {
+              zombie.vx += Math.sign(dx) * physics.moveAccel * 0.38 * dt;
+              if (zombie.grounded && dy < -90 && Math.abs(dx) < 95) {
+                zombie.vy = -physics.jumpSpeed * 0.72;
+                zombie.grounded = false;
+              }
+            }
+
+            zombie.grabTarget = distance < 92 ? zombie.target : null;
+            if (zombie.grabTarget) {
+              damagePlayer(zombie.grabTarget, 5.2 * dt, zombie.vx * 0.2, zombie.vy * 0.2);
+              zombie.grabTarget.vx += Math.sign(dx || 1) * 35 * dt;
+              zombie.vx *= Math.pow(0.45, dt);
+            }
+          }
+
+          zombie.vx = clamp(zombie.vx, -210, 210);
+          zombie.lean += (clamp(zombie.vx / physics.maxSpeed, -1, 1) * 0.16 - zombie.lean) * Math.min(1, dt * 8);
+          zombie.vy += physics.gravity * dt;
+          zombie.x += zombie.vx * dt;
+          collideHorizontal(zombie);
+          zombie.y += zombie.vy * dt;
+          zombie.grounded = false;
+          collideVertical(zombie);
+          zombie.vx *= zombie.grounded ? 0.88 : 0.98;
+
+          if (zombie.health <= 0 || zombie.y > H + 260) {
+            spawnSmoke(zombie.x + zombie.w / 2, zombie.y + zombie.h / 2, 10);
+            zombies.splice(i, 1);
+          }
+        }
+      }
+
+      function chooseZombieLadder(zombie, target) {
+        const targetCenter = playerCenter(target);
+        const center = playerCenter(zombie);
+        const onLadder = playerOnLadder(zombie);
+        if (onLadder && targetCenter.y < center.y + 60) return onLadder;
+        if (targetCenter.y > center.y - 80) return null;
+
+        let best = null;
+        let bestScore = Infinity;
+        for (const ladder of ladders) {
+          const ladderCenter = ladder.x + ladder.w / 2;
+          const reachesTargetHeight = ladder.y < center.y && ladder.y + ladder.h > center.y - 20;
+          if (!reachesTargetHeight) continue;
+          const score = Math.abs(ladderCenter - center.x) + Math.abs(ladderCenter - targetCenter.x) * 0.35;
+          if (score < bestScore) {
+            bestScore = score;
+            best = ladder;
+          }
+        }
+        return best;
+      }
+
+      function spawnZombie() {
+        const side = Math.random() > 0.5 ? 1 : -1;
+        zombies.push(makeZombie(side));
+      }
+
+      function nearestLivingPlayer(x, y) {
+        let best = null;
+        let bestDistance = Infinity;
+        for (const player of players) {
+          if (player.dead) continue;
+          const center = playerCenter(player);
+          const distance = Math.hypot(center.x - x, center.y - y);
+          if (distance < bestDistance) {
+            bestDistance = distance;
+            best = player;
+          }
+        }
+        return best;
+      }
+
+      function bulletImpacted(bullet) {
+        const pointBox = {
+          x: bullet.x - (bullet.pellet ? 3 : 4),
+          y: bullet.y - (bullet.pellet ? 3 : 4),
+          w: bullet.pellet ? 6 : 8,
+          h: bullet.pellet ? 6 : 8
+        };
+
+        for (const platform of platforms) {
+          if (overlaps(pointBox, platform) || segmentIntersectsBox(bullet.prevX, bullet.prevY, bullet.x, bullet.y, platform)) {
+            return { type: "environment", x: (bullet.prevX + bullet.x) / 2, y: (bullet.prevY + bullet.y) / 2 };
+          }
+        }
+
+        for (const enemy of enemies) {
+          if (bullet.owner === enemy) continue;
+          const circle = { x: enemy.x, y: enemy.y, r: enemy.r };
+          if (pointInCircle(bullet.x, bullet.y, circle) || segmentIntersectsCircle(bullet.prevX, bullet.prevY, bullet.x, bullet.y, circle)) {
+            return { type: "enemy", enemy, x: (bullet.prevX + bullet.x) / 2, y: (bullet.prevY + bullet.y) / 2 };
+          }
+        }
+
+        for (const zombie of zombies) {
+          const head = playerHeadCircle(zombie);
+          if (pointInCircle(bullet.x, bullet.y, head) || segmentIntersectsCircle(bullet.prevX, bullet.prevY, bullet.x, bullet.y, head)) {
+            return { type: "zombie", part: "head", zombie, x: (bullet.prevX + bullet.x) / 2, y: (bullet.prevY + bullet.y) / 2 };
+          }
+          const box = playerBodyBox(zombie);
+          if (overlaps(pointBox, box) || segmentIntersectsBox(bullet.prevX, bullet.prevY, bullet.x, bullet.y, box)) {
+            return { type: "zombie", part: "body", zombie, x: (bullet.prevX + bullet.x) / 2, y: (bullet.prevY + bullet.y) / 2 };
+          }
+        }
+
+        for (const player of players) {
+          if (player.dead) continue;
+          if (player === bullet.owner && bullet.age < 0.08) continue;
+          const head = playerHeadCircle(player);
+          if (pointInCircle(bullet.x, bullet.y, head) || segmentIntersectsCircle(bullet.prevX, bullet.prevY, bullet.x, bullet.y, head)) {
+            return { type: "character", part: "head", player, x: (bullet.prevX + bullet.x) / 2, y: (bullet.prevY + bullet.y) / 2 };
+          }
+          const box = playerBodyBox(player);
+          if (overlaps(pointBox, box) || segmentIntersectsBox(bullet.prevX, bullet.prevY, bullet.x, bullet.y, box)) {
+            return { type: "character", part: "body", player, x: (bullet.prevX + bullet.x) / 2, y: (bullet.prevY + bullet.y) / 2 };
+          }
+        }
+
+        return null;
+      }
+
+      function handleBulletImpact(bullet, impact) {
+        spawnSmoke(impact.x, impact.y, bullet.pellet ? 4 : 7);
+        if (impact.type === "character") {
+          addHitMark(impact.player, impact.part, impact.x, impact.y);
+          applyDamage(impact.player, impact.part, bullet);
+        } else if (impact.type === "enemy") {
+          impact.enemy.health -= bullet.weaponType === "shotgun" ? 12 : bullet.weaponType === "rifle" ? 38 : 20;
+        } else if (impact.type === "zombie") {
+          const damage = bulletDamage(bullet, impact.part);
+          impact.zombie.health -= damage;
+          addHitMark(impact.zombie, impact.part, impact.x, impact.y);
+        }
+      }
+
+      function bulletDamage(bullet, part) {
+        const head = part === "head";
+        if (bullet.weaponType === "rifle") return head ? 100 : 50;
+        if (bullet.weaponType === "shotgun") {
+          const distance = Math.hypot(bullet.x - bullet.originX, bullet.y - bullet.originY);
+          const falloff = clamp(1.35 - distance / 360, 0.45, 1.35);
+          return (head ? 22 : 13) * falloff;
+        }
+        if (bullet.weaponType === "enemy") return 8;
+        return head ? 50 : 20;
+      }
+
+      function applyDamage(player, part, bullet) {
+        damagePlayer(player, bulletDamage(bullet, part), bullet.vx, bullet.vy);
+      }
+
+      function damagePlayer(player, amount, impulseX, impulseY) {
+        if (player.dead) return;
+        player.health = Math.max(0, player.health - amount);
+        if (player.health <= 0) killPlayer(player, { vx: impulseX, vy: impulseY });
+      }
+
+      function killPlayer(player, bullet) {
+        if (player.dead) return;
+        const head = playerHeadCircle(player);
+        const hands = handPositions(player);
+        const body = playerBodyAnchor(player);
+        const impulseX = bullet ? clamp(bullet.vx * 0.035, -130, 130) : 0;
+        const impulseY = bullet ? clamp(bullet.vy * 0.018, -70, 70) - 55 : -55;
+        if (player.weapon) dropWeapon(player);
+        player.dead = true;
+        player.grounded = false;
+        player.ragdoll = {
+          body: {
+            x: body.x,
+            y: body.y,
+            vx: player.vx + impulseX,
+            vy: player.vy + impulseY,
+            r: 36,
+            angle: player.lean,
+            av: clamp(player.vx * 0.002 + impulseX * 0.005, -1.8, 1.8),
+            mass: 2.4
+          },
+          head: {
+            x: head.x,
+            y: head.y,
+            vx: player.vx + impulseX * 0.78,
+            vy: player.vy + impulseY * 0.85,
+            r: head.r,
+            mass: 0.8
+          },
+          left: {
+            x: hands.left.x,
+            y: hands.left.y,
+            vx: player.vx + impulseX * 0.58 - 50,
+            vy: player.vy + impulseY * 0.72,
+            r: 16,
+            mass: 0.45
+          },
+          right: {
+            x: hands.right.x,
+            y: hands.right.y,
+            vx: player.vx + impulseX * 0.58 + 50,
+            vy: player.vy + impulseY * 0.72,
+            r: 16,
+            mass: 0.45
+          }
+        };
+      }
+
+      function updateRagdoll(player, dt) {
+        if (!player.ragdoll) return;
+        const parts = [player.ragdoll.body, player.ragdoll.left, player.ragdoll.right];
+        for (const part of parts) {
+          part.vy += physics.gravity * dt;
+          part.vx *= Math.pow(0.62, dt);
+          part.vy *= Math.pow(0.72, dt);
+          part.x += part.vx * dt;
+          part.y += part.vy * dt;
+        }
+
+        for (const part of parts) collideRagdollCircle(part);
+        for (let i = 0; i < 10; i++) solveRagdollJoints(player.ragdoll);
+        for (const part of parts) collideRagdollCircle(part);
+        for (let i = 0; i < 4; i++) solveRagdollJoints(player.ragdoll);
+
+        const body = player.ragdoll.body;
+        body.angle += body.av * dt;
+        body.av *= Math.pow(0.45, dt);
+        body.angle += clamp(body.vx * 0.00018, -0.012, 0.012);
+        body.angle = clamp(body.angle, -1.35, 1.35);
+
+        player.x = body.x - player.w / 2;
+        player.y = body.y - 48;
+        player.lean = body.angle;
+        const head = attachedHeadPoint(player);
+        player.ragdoll.head.x = head.x;
+        player.ragdoll.head.y = head.y;
+        player.ragdoll.head.vx = body.vx;
+        player.ragdoll.head.vy = body.vy;
+      }
+
+      function solveRagdollJoints(rag) {
+        const leftShoulder = bodyLocalPoint(rag.body, -20, -15);
+        const rightShoulder = bodyLocalPoint(rag.body, 20, -15);
+        constrainRagdollPoint(rag.left, leftShoulder, 38, 0.62);
+        constrainRagdollPoint(rag.right, rightShoulder, 38, 0.62);
+        constrainRagdollPair(rag.left, rag.right, 48, 0.12);
+      }
+
+      function bodyLocalPoint(body, localX, localY) {
+        const cos = Math.cos(body.angle);
+        const sin = Math.sin(body.angle);
+        return {
+          x: body.x + localX * cos - localY * sin,
+          y: body.y + localX * sin + localY * cos
+        };
+      }
+
+      function attachedHeadPoint(player) {
+        const body = player.ragdoll.body;
+        const cos = Math.cos(body.angle * 0.78);
+        const sin = Math.sin(body.angle * 0.78);
+        const localX = 0;
+        const localY = -61;
+        return {
+          x: body.x + localX * cos - localY * sin,
+          y: body.y + localX * sin + localY * cos
+        };
+      }
+
+      function constrainRagdollPoint(part, anchor, target, stiffness) {
+        const dx = part.x - anchor.x;
+        const dy = part.y - anchor.y;
+        const distance = Math.hypot(dx, dy) || 1;
+        const correction = (distance - target) / distance * stiffness;
+        part.x -= dx * correction;
+        part.y -= dy * correction;
+      }
+
+      function constrainRagdollPair(a, b, target, stiffness) {
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const distance = Math.hypot(dx, dy) || 1;
+        const correction = (distance - target) / distance * stiffness;
+        const totalMass = a.mass + b.mass;
+        const ax = dx * correction * (b.mass / totalMass);
+        const ay = dy * correction * (b.mass / totalMass);
+        const bx = dx * correction * (a.mass / totalMass);
+        const by = dy * correction * (a.mass / totalMass);
+        a.x += ax;
+        a.y += ay;
+        b.x -= bx;
+        b.y -= by;
+      }
+
+      function collideRagdollCircle(part) {
+        if (part.x - part.r < 0) {
+          part.x = part.r;
+          part.vx = 0;
+        }
+        if (part.x + part.r > W) {
+          part.x = W - part.r;
+          part.vx = 0;
+        }
+        if (part.y - part.r < 0) {
+          part.y = part.r;
+          part.vy = 0;
+        }
+
+        for (const platform of platforms) {
+          const nearestX = clamp(part.x, platform.x, platform.x + platform.w);
+          const nearestY = clamp(part.y, platform.y, platform.y + platform.h);
+          const dx = part.x - nearestX;
+          const dy = part.y - nearestY;
+          const distance = Math.hypot(dx, dy);
+          if (distance >= part.r) continue;
+
+          if (distance > 0.001) {
+            const push = part.r - distance;
+            const nx = dx / distance;
+            const ny = dy / distance;
+            part.x += nx * push;
+            part.y += ny * push;
+            const velocityAlongNormal = part.vx * nx + part.vy * ny;
+            if (velocityAlongNormal < 0) {
+              part.vx -= velocityAlongNormal * nx;
+              part.vy -= velocityAlongNormal * ny;
+            }
+          } else {
+            part.y = platform.y - part.r;
+            part.vy = Math.min(part.vy, 0);
+          }
+
+          part.vx *= 0.45;
+          part.vy *= 0.25;
+        }
+      }
+
+      function spawnSmoke(x, y, count) {
+        for (let i = 0; i < count; i++) {
+          impacts.push({
+            x,
+            y,
+            vx: randomRange(-38, 38),
+            vy: randomRange(-42, 16),
+            r: randomRange(4, 10),
+            life: randomRange(0.24, 0.42),
+            maxLife: 0.42
+          });
+        }
+      }
+
+      function addHitMark(player, part, x, y) {
+        const anchor = part === "head" ? playerHeadCircle(player) : playerBodyAnchor(player);
+        player.hitMarks.push({
+          part,
+          x: x - anchor.x,
+          y: y - anchor.y,
+          r: part === "head" ? 3.8 : 4.7,
+          life: 8,
+          maxLife: 8
+        });
+      }
+
+      function updateHitMarks(player, dt) {
+        for (let i = player.hitMarks.length - 1; i >= 0; i--) {
+          const mark = player.hitMarks[i];
+          mark.life -= dt;
+          if (mark.life <= 0) player.hitMarks.splice(i, 1);
+        }
+      }
+
+      function segmentIntersectsBox(x1, y1, x2, y2, box) {
+        let tMin = 0;
+        let tMax = 1;
+        const dx = x2 - x1;
+        const dy = y2 - y1;
+        const checks = [
+          [-dx, x1 - box.x],
+          [dx, box.x + box.w - x1],
+          [-dy, y1 - box.y],
+          [dy, box.y + box.h - y1]
+        ];
+
+        for (const check of checks) {
+          const p = check[0];
+          const q = check[1];
+          if (p === 0) {
+            if (q < 0) return false;
+          } else {
+            const t = q / p;
+            if (p < 0) tMin = Math.max(tMin, t);
+            else tMax = Math.min(tMax, t);
+            if (tMin > tMax) return false;
+          }
+        }
+        return true;
+      }
+
+      function pointInCircle(x, y, circle) {
+        return Math.hypot(x - circle.x, y - circle.y) <= circle.r;
+      }
+
+      function segmentIntersectsCircle(x1, y1, x2, y2, circle) {
+        const dx = x2 - x1;
+        const dy = y2 - y1;
+        const lenSq = dx * dx + dy * dy;
+        if (lenSq === 0) return pointInCircle(x1, y1, circle);
+        const t = clamp(((circle.x - x1) * dx + (circle.y - y1) * dy) / lenSq, 0, 1);
+        const px = x1 + dx * t;
+        const py = y1 + dy * t;
+        return pointInCircle(px, py, circle);
+      }
+
+      function tryPickup(player) {
+        if (!player.highlightedPickup) return;
+        for (let i = 0; i < pickups.length; i++) {
+          const pickup = pickups[i];
+          if (pickup.id !== player.highlightedPickup) continue;
+          if (player.weapon) dropWeapon(player);
+          player.weapon = pickup.weaponState ? restoreWeapon(pickup.weaponState) : makeWeapon(pickup.type);
+          player.aim = pickup.facing;
+          player.restAim = pickup.facing;
+          player.lookAngle = pickup.facing;
+          player.facing = Math.cos(pickup.facing) >= 0 ? 1 : -1;
+          pickups.splice(i, 1);
+          return;
+        }
+      }
+
+      function updateReachAndHighlight(player, dt) {
+        const center = playerCenter(player);
+        const target = reachTarget(player);
+        const speed = player.weapon ? 1 : Math.min(1, dt * 11);
+        player.reachLeft = lerpPoint(player.reachLeft || target, target, speed);
+        player.reachRight = lerpPoint(player.reachRight || target, target, speed);
+
+        player.highlightedPickup = null;
+        if (player.weapon) return;
+
+        let best = null;
+        let bestScore = Infinity;
+        const aimX = Math.cos(player.lookAngle);
+        const aimY = Math.sin(player.lookAngle);
+        for (const pickup of pickups) {
+          const dx = pickup.x - center.x;
+          const dy = (pickup.y - 20) - center.y;
+          const distance = Math.hypot(dx, dy);
+          if (distance > 132) continue;
+          const forward = (dx * aimX + dy * aimY) / Math.max(1, distance);
+          if (forward < 0.45) continue;
+          const cross = Math.abs(dx * aimY - dy * aimX);
+          const score = cross + distance * 0.18;
+          if (score < bestScore) {
+            bestScore = score;
+            best = pickup;
+          }
+        }
+        if (best) player.highlightedPickup = best.id;
+      }
+
+      function reachTarget(player) {
+        const head = playerHeadCircle(player);
+        const aimX = Math.cos(player.aim);
+        const aimY = Math.sin(player.aim);
+        return {
+          x: head.x + aimX * 96,
+          y: head.y + aimY * 78 + 10
+        };
+      }
+
+      function lerpPoint(from, to, amount) {
+        return {
+          x: from.x + (to.x - from.x) * amount,
+          y: from.y + (to.y - from.y) * amount
+        };
+      }
+
+      function dropWeapon(player) {
+        if (!player.weapon) return;
+        const origin = dropPoint(player);
+        const aimX = Math.cos(player.visualAim);
+        const aimY = Math.sin(player.visualAim);
+        pickups.push(makePickup(
+          player.weapon.type,
+          clamp(origin.x, 70, W - 70),
+          origin.y,
+          player.visualAim,
+          aimX * 90 + player.vx * 0.35,
+          aimY * 70 - 70 + player.vy * 0.08,
+          0,
+          snapshotWeapon(player.weapon),
+          0.18,
+          false
+        ));
+        player.weapon = null;
+        player.aim = player.facing > 0 ? 0 : Math.PI;
+        player.lookAngle = player.aim;
+      }
+
+      function dropPoint(player) {
+        if (!player.weapon) return { x: player.x + player.w / 2, y: player.y + player.h / 2 };
+        const hands = handPositions(player);
+        return {
+          x: (hands.left.x + hands.right.x) / 2,
+          y: (hands.left.y + hands.right.y) / 2 + 14
+        };
+      }
+
+      function throwWeapon(player) {
+        if (!player.weapon) return;
+        const aimX = Math.cos(player.aim);
+        const aimY = Math.sin(player.aim);
+        const origin = gunPoint(player);
+        pickups.push(makePickup(
+          player.weapon.type,
+          clamp(origin.x + aimX * 24, 70, W - 70),
+          origin.y + aimY * 18,
+          player.aim,
+          aimX * 720 + player.vx * 0.45,
+          aimY * 430 - 145,
+          aimX >= 0 ? 14 : -14,
+          snapshotWeapon(player.weapon),
+          0.12,
+          true
+        ));
+        player.weapon = null;
+        player.aim = player.facing > 0 ? 0 : Math.PI;
+        player.lookAngle = player.aim;
+      }
+
+      function toggleBackHolster(player) {
+        if (player.weapon && player.weapon.type !== "pistol" && !player.backWeapon) {
+          player.backWeapon = snapshotWeapon(player.weapon);
+          player.weapon = null;
+          player.aim = player.facing > 0 ? 0 : Math.PI;
+          player.lookAngle = player.aim;
+          return;
+        }
+        if (!player.weapon && player.backWeapon) {
+          player.weapon = restoreWeapon(player.backWeapon);
+          player.backWeapon = null;
+          player.aim = player.facing > 0 ? 0 : Math.PI;
+          player.lookAngle = player.aim;
+        }
+      }
+
+      function toggleSideHolster(player) {
+        if (player.weapon && player.weapon.type === "pistol" && !player.sideWeapon) {
+          player.sideWeapon = snapshotWeapon(player.weapon);
+          player.weapon = null;
+          player.aim = player.facing > 0 ? 0 : Math.PI;
+          player.lookAngle = player.aim;
+          return;
+        }
+        if (!player.weapon && player.sideWeapon) {
+          player.weapon = restoreWeapon(player.sideWeapon);
+          player.sideWeapon = null;
+          player.aim = player.facing > 0 ? 0 : Math.PI;
+          player.lookAngle = player.aim;
+        }
+      }
+
+      function makeWeapon(type) {
+        const def = weaponDefs[type];
+        return {
+          type,
+          def,
+          ammo: def.mag,
+          cooldown: 0,
+          reloadMode: "",
+          reloadTimer: 0,
+          pumpTimer: 0,
+          pumpQueued: false,
+          recoil: 0,
+          blockOffset: 0,
+          flash: 0
+        };
+      }
+
+      function snapshotWeapon(weapon) {
+        return {
+          type: weapon.type,
+          ammo: weapon.ammo,
+          cooldown: weapon.cooldown,
+          reloadMode: weapon.reloadMode,
+          reloadTimer: weapon.reloadTimer,
+          pumpTimer: weapon.pumpTimer,
+          pumpQueued: weapon.pumpQueued,
+          recoil: weapon.recoil,
+          blockOffset: weapon.blockOffset
+        };
+      }
+
+      function restoreWeapon(state) {
+        const weapon = makeWeapon(state.type);
+        weapon.ammo = clamp(state.ammo, 0, weapon.def.mag);
+        weapon.cooldown = Math.max(0, state.cooldown || 0);
+        weapon.reloadMode = state.reloadMode || "";
+        weapon.reloadTimer = Math.max(0, state.reloadTimer || 0);
+        weapon.pumpTimer = Math.max(0, state.pumpTimer || 0);
+        weapon.pumpQueued = Boolean(state.pumpQueued);
+        weapon.recoil = Math.max(0, state.recoil || 0);
+        weapon.blockOffset = Math.max(0, state.blockOffset || 0);
+        return weapon;
+      }
+
+      function updatePickups(dt) {
+        for (const pickup of pickups) {
+          pickup.prevY = pickup.y;
+          pickup.ignorePlayerTimer = Math.max(0, pickup.ignorePlayerTimer - dt);
+          for (const id of Object.keys(pickup.hitTimers)) {
+            pickup.hitTimers[id] -= dt;
+            if (pickup.hitTimers[id] <= 0) delete pickup.hitTimers[id];
+          }
+          pickup.vy += physics.gravity * dt;
+          pickup.x += pickup.vx * dt;
+          pickup.y += pickup.vy * dt;
+          pickup.facing += pickup.spin * dt;
+          pickup.vx *= pickup.grounded ? 0.88 : 0.99;
+          pickup.spin *= pickup.grounded ? 0.82 : 0.995;
+          pickup.grounded = false;
+          collidePickup(pickup);
+          collidePickupWithPlayers(pickup);
+          collidePickup(pickup);
+          if (pickup.thrown && pickup.grounded && Math.hypot(pickup.vx, pickup.vy) < 28 && Math.abs(pickup.spin) < 0.35) {
+            pickup.thrown = false;
+          }
+        }
+
+        pickupTimer -= dt;
+        if (pickupTimer <= 0 && pickups.length < 5) {
+          spawnPickup();
+          pickupTimer = randomRange(2.4, 4.2);
+        }
+      }
+
+      function spawnPickup() {
+        const floor = platforms[0];
+        const x = randomRange(90, W - 90);
+        const type = weaponOrder[Math.floor(Math.random() * weaponOrder.length)];
+        pickups.push(makePickup(type, x, floor.y - 5, Math.random() > 0.5 ? 0 : Math.PI));
+      }
+
+      function spawnPickupOnPlatform(platform, x, type, facing) {
+        pickups.push(makePickup(type, x, platform.y - 5, facing));
+      }
+
+      function makePickup(type, x, y, facing, vx = 0, vy = 0, spin = 0, weaponState = null, ignorePlayerTimer = 0, thrown = false) {
+        return {
+          id: ++pickupSerial,
+          type,
+          weaponState,
+          x,
+          y,
+          vx,
+          vy,
+          facing,
+          spin,
+          prevY: y,
+          ignorePlayerTimer,
+          thrown,
+          hitTimers: {},
+          grounded: false
+        };
+      }
+
+      function collidePickup(pickup) {
+        const halfW = weaponDefs[pickup.type].size.w / 2;
+        if (pickup.x - halfW < 18) {
+          pickup.x = 18 + halfW;
+          pickup.vx *= -0.28;
+        } else if (pickup.x + halfW > W - 18) {
+          pickup.x = W - 18 - halfW;
+          pickup.vx *= -0.28;
+        }
+
+        for (const platform of platforms) {
+          const withinX = pickup.x + halfW > platform.x && pickup.x - halfW < platform.x + platform.w;
+          const crossingTop = pickup.y >= platform.y && pickup.prevY <= platform.y + 18;
+          if (withinX && pickup.vy >= 0 && crossingTop) {
+            pickup.y = platform.y;
+            pickup.vy = 0;
+            pickup.grounded = true;
+            return;
+          }
+        }
+
+        if (pickup.y > H - 2) {
+          pickup.y = H - 2;
+          pickup.vy = 0;
+          pickup.grounded = true;
+        }
+      }
+
+      function collidePickupWithPlayers(pickup) {
+        if (!pickup.thrown) return;
+        if (pickup.ignorePlayerTimer > 0) return;
+        const def = weaponDefs[pickup.type];
+        const pickupMass = weaponMass(pickup.type);
+        const pickupBox = {
+          x: pickup.x - def.size.w / 2,
+          y: pickup.y - def.size.h - 17,
+          w: def.size.w,
+          h: def.size.h + 18
+        };
+
+        for (const player of players) {
+          if (player.dead) continue;
+          const playerBox = playerFullBox(player);
+          if (!overlaps(pickupBox, playerBox)) continue;
+          const pickupCx = pickupBox.x + pickupBox.w / 2;
+          const pickupCy = pickupBox.y + pickupBox.h / 2;
+          const playerCx = playerBox.x + playerBox.w / 2;
+          const playerCy = playerBox.y + playerBox.h / 2;
+          const relativeSpeed = Math.hypot(pickup.vx - player.vx, pickup.vy - player.vy);
+          if (!pickup.hitTimers[player.name] && relativeSpeed > 90) {
+            const damage = clamp((relativeSpeed - 90) / 55, 1, 12);
+            damagePlayer(player, damage, pickup.vx, pickup.vy);
+            addHitMark(player, pickupCy < playerBox.y + playerBox.h * 0.33 ? "head" : "body", pickup.x, pickup.y - 18);
+            spawnSmoke(pickup.x, pickup.y - 18, 4);
+            pickup.hitTimers[player.name] = 0.42;
+          }
+
+          const overlapX = pickupBox.w / 2 + playerBox.w / 2 - Math.abs(pickupCx - playerCx);
+          const overlapY = pickupBox.h / 2 + playerBox.h / 2 - Math.abs(pickupCy - playerCy);
+
+          if (overlapX < overlapY) {
+            const dir = pickupCx < playerCx ? -1 : 1;
+            pickup.x += dir * (overlapX + 1);
+            const exchange = resolveVelocity1D(pickup.vx, player.vx, pickupMass, player.mass, 0.42);
+            pickup.vx = exchange.a + dir * 32;
+            player.vx = exchange.b;
+          } else {
+            const dir = pickupCy < playerCy ? -1 : 1;
+            pickup.y += dir * (overlapY + 1);
+            const exchange = resolveVelocity1D(pickup.vy, player.vy, pickupMass, player.mass, 0.32);
+            pickup.vy = exchange.a + dir * 24;
+            player.vy = exchange.b;
+            if (dir < 0) pickup.grounded = false;
+          }
+          pickup.spin += clamp(pickup.vx / 70, -8, 8);
+        }
+      }
+
+      function weaponMass(type) {
+        if (type === "shotgun") return 2.3;
+        if (type === "rifle") return 2.0;
+        return 1.1;
+      }
+
+      function resolveVelocity1D(aVel, bVel, aMass, bMass, bounce) {
+        const total = aMass + bMass;
+        return {
+          a: ((aMass - bMass * bounce) * aVel + bMass * (1 + bounce) * bVel) / total,
+          b: (aMass * (1 + bounce) * aVel + (bMass - aMass * bounce) * bVel) / total
+        };
+      }
+
+      function collideHorizontal(player) {
+        const leftLimit = player.isZombie ? -100 : 0;
+        const rightLimit = player.isZombie ? W + 100 : W;
+        if (player.x < leftLimit) {
+          player.x = leftLimit;
+          player.vx = Math.max(0, player.vx);
+        } else if (player.x + player.w > rightLimit) {
+          player.x = rightLimit - player.w;
+          player.vx = Math.min(0, player.vx);
+        }
+
+        for (const platform of platforms) {
+          if (!overlaps(player, platform)) continue;
+          if (player.vx > 0) {
+            player.x = platform.x - player.w;
+          } else if (player.vx < 0) {
+            player.x = platform.x + platform.w;
+          }
+          player.vx = 0;
+        }
+      }
+
+      function collideVertical(player) {
+        if (player.y < 0) {
+          player.y = 0;
+          player.vy = 0;
+        }
+
+        for (const platform of platforms) {
+          if (!overlaps(player, platform)) continue;
+          if (player.vy > 0) {
+            player.y = platform.y - player.h;
+            player.vy = 0;
+            player.grounded = true;
+          } else if (player.vy < 0) {
+            player.y = platform.y + platform.h;
+            player.vy = 0;
+          }
+        }
+
+        if (player.y + player.h > H) {
+          player.y = H - player.h;
+          player.vy = 0;
+          player.grounded = true;
+        }
+      }
+
+      function overlaps(a, b) {
+        return a.x < b.x + b.w &&
+          a.x + a.w > b.x &&
+          a.y < b.y + b.h &&
+          a.y + a.h > b.y;
+      }
+
+      function playerBox(player) {
+        return playerBodyBox(player);
+      }
+
+      function playerBodyBox(player) {
+        return {
+          x: player.x + 10,
+          y: player.y + 16,
+          w: player.w - 20,
+          h: player.h - 16
+        };
+      }
+
+      function playerHeadCircle(player) {
+        if (player.proneT > 0.05 && !player.dead) {
+          const pivot = {
+            x: player.x + player.w / 2,
+            y: player.y + player.h
+          };
+          const angle = player.lean * 0.78 + player.proneDir * (Math.PI / 2) * player.proneT;
+          const localX = 0;
+          const localY = -105 + 92 * player.proneT;
+          return {
+            x: pivot.x + localX * Math.cos(angle) - localY * Math.sin(angle),
+            y: pivot.y + localX * Math.sin(angle) + localY * Math.cos(angle),
+            r: 24
+          };
+        }
+        const center = playerCenter(player);
+        return {
+          x: center.x,
+          y: player.y - 13,
+          r: 24
+        };
+      }
+
+      function playerBodyAnchor(player) {
+        return {
+          x: player.x + player.w / 2,
+          y: player.y + 48
+        };
+      }
+
+      function playerFullBox(player) {
+        const body = playerBodyBox(player);
+        const head = playerHeadCircle(player);
+        return {
+          x: Math.min(body.x, head.x - head.r),
+          y: Math.min(body.y, head.y - head.r),
+          w: Math.max(body.x + body.w, head.x + head.r) - Math.min(body.x, head.x - head.r),
+          h: Math.max(body.y + body.h, head.y + head.r) - Math.min(body.y, head.y - head.r)
+        };
+      }
+
+      function resolvePlayerCollisions() {
+        for (let i = 0; i < players.length; i++) {
+          for (let j = i + 1; j < players.length; j++) {
+            const a = players[i];
+            const b = players[j];
+            if (a.dead || b.dead) continue;
+            const boxA = playerFullBox(a);
+            const boxB = playerFullBox(b);
+            if (!overlaps(boxA, boxB)) continue;
+
+            const ax = boxA.x + boxA.w / 2;
+            const ay = boxA.y + boxA.h / 2;
+            const bx = boxB.x + boxB.w / 2;
+            const by = boxB.y + boxB.h / 2;
+            const overlapX = boxA.w / 2 + boxB.w / 2 - Math.abs(ax - bx);
+            const overlapY = boxA.h / 2 + boxB.h / 2 - Math.abs(ay - by);
+
+            if (overlapX < overlapY) {
+              const dir = ax < bx ? -1 : 1;
+              const split = overlapX / 2 + 0.5;
+              a.x += dir * split;
+              b.x -= dir * split;
+              const exchange = resolveVelocity1D(a.vx, b.vx, a.mass, b.mass, 0.26);
+              a.vx = exchange.a;
+              b.vx = exchange.b;
+              collideHorizontal(a);
+              collideHorizontal(b);
+            } else {
+              const dir = ay < by ? -1 : 1;
+              const split = overlapY / 2 + 0.5;
+              a.y += dir * split;
+              b.y -= dir * split;
+              const exchange = resolveVelocity1D(a.vy, b.vy, a.mass, b.mass, 0.18);
+              a.vy = exchange.a;
+              b.vy = exchange.b;
+              collideVertical(a);
+              collideVertical(b);
+            }
+          }
+        }
+      }
+
+      function resolveZombiePlayerCollisions() {
+        for (const zombie of zombies) {
+          const zombieBox = playerFullBox(zombie);
+          for (const player of players) {
+            if (player.dead) continue;
+            const playerBox = playerFullBox(player);
+            if (!overlaps(zombieBox, playerBox)) continue;
+
+            const zx = zombieBox.x + zombieBox.w / 2;
+            const zy = zombieBox.y + zombieBox.h / 2;
+            const px = playerBox.x + playerBox.w / 2;
+            const py = playerBox.y + playerBox.h / 2;
+            const overlapX = zombieBox.w / 2 + playerBox.w / 2 - Math.abs(zx - px);
+            const overlapY = zombieBox.h / 2 + playerBox.h / 2 - Math.abs(zy - py);
+
+            if (overlapX < overlapY) {
+              const dir = zx < px ? -1 : 1;
+              const split = overlapX / 2 + 0.5;
+              zombie.x += dir * split;
+              player.x -= dir * split;
+              const exchange = resolveVelocity1D(zombie.vx, player.vx, zombie.mass, player.mass, 0.16);
+              zombie.vx = exchange.a;
+              player.vx = exchange.b;
+              collideHorizontal(zombie);
+              collideHorizontal(player);
+            } else {
+              const dir = zy < py ? -1 : 1;
+              const split = overlapY / 2 + 0.5;
+              zombie.y += dir * split;
+              player.y -= dir * split;
+              const exchange = resolveVelocity1D(zombie.vy, player.vy, zombie.mass, player.mass, 0.12);
+              zombie.vy = exchange.a;
+              player.vy = exchange.b;
+              collideVertical(zombie);
+              collideVertical(player);
+            }
+          }
+        }
+      }
+
+      function resolveHeldWeaponCollisions() {
+        for (const holder of players) {
+          if (!holder.weapon || holder.dead) continue;
+          const def = holder.weapon.def;
+          const gun = gunPoint(holder);
+          const aimX = Math.cos(holder.visualAim);
+          const aimY = Math.sin(holder.visualAim);
+          const muzzle = {
+            x: gun.x + aimX * (def.size.w * 0.32),
+            y: gun.y + aimY * (def.size.w * 0.32)
+          };
+          const weaponBox = {
+            x: muzzle.x - Math.max(15, def.size.w * 0.24),
+            y: muzzle.y - Math.max(12, def.size.h * 0.75),
+            w: Math.max(30, def.size.w * 0.48),
+            h: Math.max(24, def.size.h * 1.5)
+          };
+
+          for (const other of players) {
+            if (other === holder || other.dead) continue;
+            const box = playerFullBox(other);
+            if (!overlaps(weaponBox, box)) continue;
+
+            const overlapX = Math.min(weaponBox.x + weaponBox.w, box.x + box.w) - Math.max(weaponBox.x, box.x);
+            const overlapY = Math.min(weaponBox.y + weaponBox.h, box.y + box.h) - Math.max(weaponBox.y, box.y);
+            const compression = clamp(Math.min(overlapX, overlapY) + 4, 0, def.size.w * 0.32);
+            holder.weapon.blockOffset += (compression - holder.weapon.blockOffset) * 0.32;
+
+            const holderSpeedIntoTarget = Math.max(0, holder.vx * aimX + holder.vy * aimY);
+            const weaponMassValue = weaponMass(holder.weapon.type);
+            const bodyDominance = weaponMassValue / (other.mass + weaponMassValue);
+            other.vx += aimX * holderSpeedIntoTarget * bodyDominance * 0.035;
+            other.vy += aimY * holderSpeedIntoTarget * bodyDominance * 0.015;
+          }
+
+          restrictHeldWeaponAgainstArena(holder, weaponBox, def);
+        }
+      }
+
+      function restrictHeldWeaponAgainstArena(holder, weaponBox, def) {
+        let compression = 0;
+
+        if (weaponBox.x < 18) compression = Math.max(compression, 18 - weaponBox.x);
+        if (weaponBox.x + weaponBox.w > W - 18) compression = Math.max(compression, weaponBox.x + weaponBox.w - (W - 18));
+        if (weaponBox.y < 0) compression = Math.max(compression, -weaponBox.y);
+
+        for (const platform of platforms) {
+          if (!overlaps(weaponBox, platform)) continue;
+          const overlapX = Math.min(weaponBox.x + weaponBox.w, platform.x + platform.w) - Math.max(weaponBox.x, platform.x);
+          const overlapY = Math.min(weaponBox.y + weaponBox.h, platform.y + platform.h) - Math.max(weaponBox.y, platform.y);
+          compression = Math.max(compression, Math.min(overlapX, overlapY));
+        }
+
+        if (compression > 0) {
+          const target = clamp(compression + 4, 0, def.size.w * 0.38);
+          holder.weapon.blockOffset += (target - holder.weapon.blockOffset) * 0.38;
+        }
+      }
+
+      function clamp(value, min, max) {
+        return Math.max(min, Math.min(max, value));
+      }
+
+      function randomRange(min, max) {
+        return min + Math.random() * (max - min);
+      }
+
+      function angleDelta(from, to) {
+        return Math.atan2(Math.sin(to - from), Math.cos(to - from));
+      }
+
+      function approachAngle(from, to, amount) {
+        return from + angleDelta(from, to) * Math.min(1, amount);
+      }
+
+      function drawArena() {
+        const sky = ctx.createLinearGradient(0, 0, 0, H);
+        sky.addColorStop(0, "#ffffff");
+        sky.addColorStop(0.72, "#f7f9fb");
+        sky.addColorStop(1, "#eef2f5");
+        ctx.fillStyle = sky;
+        ctx.fillRect(0, 0, W, H);
+
+        ctx.save();
+        ctx.globalAlpha = 0.62;
+        ctx.strokeStyle = "#dfe6ec";
+        ctx.lineWidth = 1;
+        for (let x = 0; x <= W; x += 64) {
+          ctx.beginPath();
+          ctx.moveTo(x, 0);
+          ctx.lineTo(x, H);
+          ctx.stroke();
+        }
+        for (let y = 0; y <= H; y += 64) {
+          ctx.beginPath();
+          ctx.moveTo(0, y);
+          ctx.lineTo(W, y);
+          ctx.stroke();
+        }
+        ctx.restore();
+
+        ctx.fillStyle = "rgba(80,100,120,0.08)";
+        ctx.fillRect(0, 0, 18, H);
+        ctx.fillRect(W - 18, 0, 18, H);
+
+        for (const platform of platforms) drawPlatform(platform);
+        for (const ladder of ladders) drawLadder(ladder);
+      }
+
+      function drawLadder(ladder) {
+        ctx.save();
+        ctx.globalAlpha = 0.78;
+        ctx.strokeStyle = "#9aa8b3";
+        ctx.lineWidth = 5;
+        ctx.lineCap = "round";
+        const left = ladder.x + 12;
+        const right = ladder.x + ladder.w - 12;
+        ctx.beginPath();
+        ctx.moveTo(left, ladder.y);
+        ctx.lineTo(left, ladder.y + ladder.h);
+        ctx.moveTo(right, ladder.y);
+        ctx.lineTo(right, ladder.y + ladder.h);
+        ctx.stroke();
+        ctx.lineWidth = 4;
+        for (let y = ladder.y + 18; y < ladder.y + ladder.h - 8; y += 28) {
+          ctx.beginPath();
+          ctx.moveTo(left, y);
+          ctx.lineTo(right, y);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      function drawPlatform(platform) {
+        const top = platform.kind === "floor" ? "#596673" : "#637481";
+        const side = platform.kind === "floor" ? "#26313a" : "#2d3b44";
+        roundRect(platform.x, platform.y, platform.w, platform.h, platform.kind === "floor" ? 0 : 8);
+        ctx.fillStyle = side;
+        ctx.fill();
+        ctx.fillStyle = top;
+        roundRect(platform.x, platform.y, platform.w, Math.min(10, platform.h), platform.kind === "floor" ? 0 : 8);
+        ctx.fill();
+        ctx.strokeStyle = "rgba(255,255,255,0.12)";
+        ctx.lineWidth = 2;
+        roundRect(platform.x + 1, platform.y + 1, platform.w - 2, platform.h - 2, platform.kind === "floor" ? 0 : 8);
+        ctx.stroke();
+      }
+
+      function drawPickups() {
+        for (const pickup of pickups) {
+          const def = weaponDefs[pickup.type];
+          const highlighted = players.some((player) => player.highlightedPickup === pickup.id);
+          ctx.save();
+          ctx.translate(pickup.x, pickup.y - 17);
+          ctx.rotate(pickup.facing);
+          if (Math.cos(pickup.facing) < 0) ctx.scale(1, -1);
+          ctx.shadowColor = highlighted ? "#ffffff" : def.color;
+          ctx.shadowBlur = highlighted ? 28 : 14;
+          drawWeaponShape(def, 0);
+          if (highlighted) {
+            ctx.strokeStyle = "#111820";
+            ctx.lineWidth = 3;
+            roundRect(-def.size.w * 0.52, -def.size.h * 0.86, def.size.w * 1.14, def.size.h * 1.72, 6);
+            ctx.stroke();
+          }
+          ctx.shadowBlur = 0;
+          ctx.restore();
+        }
+      }
+
+      function drawBullets() {
+        for (const bullet of bullets) {
+          const alpha = bullet.pellet ? clamp(bullet.life / bullet.maxLife, 0, 1) : 1;
+          ctx.save();
+          ctx.globalAlpha = alpha;
+          ctx.strokeStyle = bullet.color;
+          ctx.lineWidth = bullet.pellet ? 4 : 5;
+          ctx.lineCap = "round";
+          ctx.beginPath();
+          ctx.moveTo(bullet.x, bullet.y);
+          ctx.lineTo(bullet.x - bullet.vx * 0.018, bullet.y - bullet.vy * 0.018);
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+
+      function drawImpacts() {
+        for (const puff of impacts) {
+          const alpha = clamp(puff.life / puff.maxLife, 0, 1);
+          ctx.save();
+          ctx.globalAlpha = alpha * 0.48;
+          ctx.fillStyle = "#6d747a";
+          ctx.beginPath();
+          ctx.arc(puff.x, puff.y, puff.r * (1.2 - alpha * 0.25), 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
+      }
+
+      function drawEnemies() {
+        for (const enemy of enemies) {
+          const turretX = enemy.x;
+          const turretY = enemy.y + enemy.r + 14;
+          ctx.save();
+          ctx.shadowColor = "rgba(0,0,0,0.24)";
+          ctx.shadowBlur = 16;
+          ctx.fillStyle = "#5e6cff";
+          ctx.beginPath();
+          ctx.arc(enemy.x, enemy.y, enemy.r, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.shadowBlur = 0;
+          ctx.strokeStyle = "rgba(255,255,255,0.35)";
+          ctx.lineWidth = 3;
+          ctx.stroke();
+
+          ctx.strokeStyle = "#222833";
+          ctx.lineWidth = 7;
+          ctx.lineCap = "round";
+          ctx.beginPath();
+          ctx.moveTo(enemy.x, enemy.y + enemy.r - 2);
+          ctx.lineTo(turretX, turretY);
+          ctx.lineTo(turretX + Math.cos(enemy.aim) * 30, turretY + Math.sin(enemy.aim) * 30);
+          ctx.stroke();
+
+          ctx.fillStyle = "#d74242";
+          ctx.beginPath();
+          ctx.arc(turretX, turretY, 8, 0, Math.PI * 2);
+          ctx.fill();
+
+          const hp = clamp(enemy.health / 60, 0, 1);
+          ctx.fillStyle = "rgba(20,24,28,0.35)";
+          roundRect(enemy.x - 28, enemy.y - enemy.r - 14, 56, 6, 3);
+          ctx.fill();
+          ctx.fillStyle = "#ff6262";
+          roundRect(enemy.x - 28, enemy.y - enemy.r - 14, 56 * hp, 6, 3);
+          ctx.fill();
+          ctx.restore();
+        }
+      }
+
+      function drawZombies() {
+        for (const zombie of zombies) {
+          const hands = zombieHandPositions(zombie);
+          drawHand(hands.left, zombie, false);
+          drawBody(zombie);
+          drawHitMarks(zombie, "body");
+          drawHead(zombie);
+          drawHitMarks(zombie, "head");
+          drawHand(hands.right, zombie, true);
+        }
+      }
+
+      function zombieHandPositions(zombie) {
+        const head = playerHeadCircle(zombie);
+        const angle = zombie.target ? Math.atan2(playerCenter(zombie.target).y - head.y, playerCenter(zombie.target).x - head.x) : zombie.lookAngle;
+        const aimX = Math.cos(angle);
+        const aimY = Math.sin(angle);
+        const reach = zombie.grabTarget ? 76 : 64;
+        const base = {
+          x: head.x + aimX * reach,
+          y: head.y + 18 + aimY * 42
+        };
+        return {
+          left: leanPoint(zombie, { x: base.x - aimY * 12, y: base.y + aimX * 12 }, 0.45),
+          right: leanPoint(zombie, { x: base.x + aimY * 12, y: base.y - aimX * 12 }, 0.45)
+        };
+      }
+
+      function drawPlayer(player) {
+        if (player.dead) {
+          drawRagdoll(player);
+          drawNameAndAmmo(player);
+          return;
+        }
+
+        const hands = handPositions(player);
+        const aimForLayer = player.weapon || player.actionTimer > 0 || player.grabHeld ? player.visualAim : player.facing > 0 ? 0 : Math.PI;
+        const aimingRight = Math.cos(aimForLayer) >= 0;
+        const rear = aimingRight ? hands.left : hands.right;
+        const front = aimingRight ? hands.right : hands.left;
+
+        if (player.backWeapon) drawHolsteredWeapon(player, player.backWeapon, "back");
+        if (!player.weapon) drawHand(rear, player, false);
+        drawBody(player);
+        if (player.sideWeapon) drawHolsteredWeapon(player, player.sideWeapon, "side");
+        drawHitMarks(player, "body");
+        drawHead(player);
+        drawHitMarks(player, "head");
+        if (player.weapon) {
+          drawHeldWeapon(player);
+          drawHand(rear, player, false);
+        }
+        drawHand(front, player, true);
+        drawNameAndAmmo(player);
+      }
+
+      function drawRagdoll(player) {
+        if (!player.ragdoll) return;
+        const rag = player.ragdoll;
+
+        ctx.save();
+        ctx.strokeStyle = "rgba(24,28,32,0.18)";
+        ctx.lineWidth = 7;
+        ctx.lineCap = "round";
+        ctx.beginPath();
+        ctx.moveTo(rag.body.x, rag.body.y - 8);
+        ctx.lineTo(rag.head.x, rag.head.y);
+        ctx.moveTo(rag.body.x - 8, rag.body.y);
+        ctx.lineTo(rag.left.x, rag.left.y);
+        ctx.moveTo(rag.body.x + 8, rag.body.y);
+        ctx.lineTo(rag.right.x, rag.right.y);
+        ctx.stroke();
+        ctx.restore();
+
+        drawHand(rag.left, player, false);
+        if (player.backWeapon) drawHolsteredWeapon(player, player.backWeapon, "back");
+        drawBody(player);
+        if (player.sideWeapon) drawHolsteredWeapon(player, player.sideWeapon, "side");
+        drawHitMarks(player, "body");
+        drawHead(player);
+        drawHitMarks(player, "head");
+        drawHand(rag.right, player, true);
+      }
+
+      function drawRagdollHead(player, rag) {
+        const faceX = Math.cos(player.visualLookAngle);
+        const faceY = Math.sin(player.visualLookAngle);
+        const facing = Math.abs(faceX) > 0.12 ? (faceX >= 0 ? 1 : -1) : player.facing;
+        const eyeBaseX = rag.head.x + facing * 7;
+        const eyeBaseY = rag.head.y - 4 + clamp(faceY * 5, -5, 5);
+        ctx.save();
+        ctx.translate(rag.body.x, rag.body.y);
+        ctx.rotate(rag.body.angle * 0.32);
+        ctx.translate(-rag.body.x, -rag.body.y);
+        ctx.shadowColor = "rgba(0,0,0,0.34)";
+        ctx.shadowBlur = 12;
+        ctx.fillStyle = player.color;
+        ctx.beginPath();
+        ctx.arc(rag.head.x, rag.head.y, 26, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.shadowBlur = 0;
+        ctx.strokeStyle = "rgba(255,255,255,0.25)";
+        ctx.lineWidth = 3;
+        ctx.stroke();
+
+        ctx.fillStyle = "#101418";
+        ctx.beginPath();
+        ctx.arc(eyeBaseX - facing * 3, eyeBaseY, 3.7, 0, Math.PI * 2);
+        ctx.arc(eyeBaseX + facing * 8, eyeBaseY + faceY * 1.5, 3.3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = "rgba(255,255,255,0.22)";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(rag.head.x + facing * 9, rag.head.y + 5, 9, 0.18 * facing, 0.85 * facing, facing < 0);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      function drawRagdollCircle(part, fill, radius) {
+        ctx.save();
+        ctx.shadowColor = "rgba(0,0,0,0.26)";
+        ctx.shadowBlur = 10;
+        ctx.fillStyle = fill;
+        ctx.beginPath();
+        ctx.arc(part.x, part.y, radius, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.shadowBlur = 0;
+        ctx.strokeStyle = "rgba(255,255,255,0.24)";
+        ctx.lineWidth = 2.5;
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      function drawHitMarks(player, part) {
+        if (!player.hitMarks.length) return;
+        const anchor = part === "head" ? playerHeadCircle(player) : playerBodyAnchor(player);
+        const amount = part === "head" ? 0.78 : 1;
+        const pivot = {
+          x: player.x + player.w / 2,
+          y: player.y + player.h
+        };
+        ctx.save();
+        ctx.translate(pivot.x, pivot.y);
+        ctx.rotate(player.lean * amount);
+        ctx.translate(-pivot.x, -pivot.y);
+        ctx.lineWidth = 1.5;
+        for (const mark of player.hitMarks) {
+          if (mark.part !== part) continue;
+          const alpha = clamp(mark.life / mark.maxLife, 0, 1);
+          ctx.globalAlpha = alpha;
+          ctx.fillStyle = "#641516";
+          ctx.strokeStyle = "rgba(20,0,0,0.35)";
+          ctx.beginPath();
+          ctx.arc(anchor.x + mark.x, anchor.y + mark.y, mark.r, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      function handPositions(player) {
+        const center = playerCenter(player);
+        const facing = player.facing;
+
+        if (player.weapon) {
+          const gun = gunPoint(player);
+          const aimingRight = Math.cos(player.visualAim) >= 0;
+          if (player.weapon.type === "pistol") {
+            const grip = gunLocalPoint(player, gun, -8, 12);
+            return {
+              left: { x: grip.x - 3, y: grip.y + 1 },
+              right: { x: grip.x + 3, y: grip.y - 1 }
+            };
+          }
+          const triggerGrip = gunLocalPoint(player, gun, -12, 13);
+          const supportGrip = gunLocalPoint(player, gun, 20, 9);
+          return {
+            left: aimingRight ? supportGrip : triggerGrip,
+            right: aimingRight ? triggerGrip : supportGrip
+          };
+        }
+
+        if (player.grabHeld && player.grabAnchor) {
+          const anchor = grabAnchorPoint(player.grabAnchor);
+          if (anchor) {
+            return {
+              left: { x: anchor.x - 4, y: anchor.y + 2 },
+              right: { x: anchor.x + 4, y: anchor.y - 2 }
+            };
+          }
+        }
+
+        if (player.actionTimer > 0 || player.grabHeld) {
+          const target = player.reachRight || reachTarget(player);
+          return {
+            left: leanPoint(player, { x: target.x - 4, y: target.y + 3 }),
+            right: leanPoint(player, { x: target.x + 4, y: target.y - 3 })
+          };
+        }
+
+        const moving = Math.abs(player.vx) > 35;
+        const bob = moving ? Math.sin(player.handPhase) * 8 : 0;
+        const walkLean = clamp(player.vx / physics.maxSpeed, -1, 1);
+        const gravityDrop = clamp(player.vy / 90, -6, 14);
+        return {
+          left: leanPoint(player, {
+            x: center.x + facing * 12 - 18,
+            y: center.y + 6 + bob - walkLean * 5 + gravityDrop
+          }),
+          right: leanPoint(player, {
+            x: center.x + facing * 28,
+            y: center.y + 4 - bob + walkLean * 5 + gravityDrop
+          })
+        };
+      }
+
+      function gunPoint(player) {
+        const center = playerCenter(player);
+        const weapon = player.weapon;
+        const aimBlend = player.aimBlend;
+        const shoulderLift = -18 + (-44 + 18) * aimBlend;
+        const pistolReachBonus = weapon.type === "pistol" ? 18 * aimBlend : 0;
+        const shotgunReachBonus = weapon.type === "shotgun" ? 20 * aimBlend : 0;
+        const reach = 42 + (34 - 42) * aimBlend + pistolReachBonus + shotgunReachBonus;
+        const pumpBack = weapon.pumpTimer > 0 ? 10 : 0;
+        const recoilBack = weapon.recoil + pumpBack + weapon.blockOffset;
+        const aimX = Math.cos(player.visualAim);
+        const aimY = Math.sin(player.visualAim);
+        return leanPoint(player, {
+          x: center.x + aimX * reach - aimX * recoilBack,
+          y: center.y + aimY * reach + shoulderLift - aimY * recoilBack
+        });
+      }
+
+      function gunLocalPoint(player, gun, localX, localY) {
+        const flipY = Math.cos(player.visualAim) < 0 ? -1 : 1;
+        const x = localX;
+        const y = localY * flipY;
+        const cos = Math.cos(player.visualAim);
+        const sin = Math.sin(player.visualAim);
+        return {
+          x: gun.x + x * cos - y * sin,
+          y: gun.y + x * sin + y * cos
+        };
+      }
+
+      function muzzlePoint(player) {
+        const gun = gunPoint(player);
+        const size = player.weapon.def.size.w;
+        return {
+          x: gun.x + Math.cos(player.aim) * (size * 0.52),
+          y: gun.y + Math.sin(player.aim) * (size * 0.52)
+        };
+      }
+
+      function drawHeldWeapon(player) {
+        if (!player.weapon) return;
+        const weapon = player.weapon;
+        const def = weapon.def;
+        const gun = gunPoint(player);
+        weapon.flash = Math.max(0, weapon.flash - 1 / 60);
+
+        ctx.save();
+        ctx.translate(gun.x, gun.y);
+        ctx.rotate(player.visualAim);
+        if (Math.cos(player.visualAim) < 0) ctx.scale(1, -1);
+        drawWeaponShape(def, weapon.flash);
+        ctx.restore();
+      }
+
+      function drawHolsteredWeapon(player, weaponState, slot) {
+        const def = weaponDefs[weaponState.type];
+        const cx = player.x + player.w / 2;
+        const pivot = { x: cx, y: player.y + player.h };
+        const facing = player.facing;
+        const local = slot === "back"
+          ? { x: -facing * 16, y: -54, angle: -Math.PI / 2 + player.lean * 0.3, scale: 0.86 }
+          : { x: facing * 34, y: -25, angle: Math.PI / 2 + facing * 0.16 + player.lean * 0.2, scale: 0.74 };
+        const cos = Math.cos(player.lean);
+        const sin = Math.sin(player.lean);
+        const x = pivot.x + local.x * cos - local.y * sin;
+        const y = pivot.y + local.x * sin + local.y * cos;
+
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.rotate(local.angle);
+        ctx.scale(local.scale, local.scale);
+        ctx.globalAlpha = slot === "back" ? 0.9 : 0.96;
+        ctx.shadowColor = "rgba(0,0,0,0.22)";
+        ctx.shadowBlur = 10;
+        drawWeaponShape(def, 0);
+        ctx.restore();
+      }
+
+      function drawWeaponShape(def, flash) {
+        ctx.fillStyle = def.color;
+        roundRect(-def.size.w * 0.45, -def.size.h / 2, def.size.w, def.size.h, 3);
+        ctx.fill();
+        ctx.fillStyle = "rgba(255,255,255,0.52)";
+        ctx.fillRect(def.size.w * 0.05, -def.size.h / 2 + 3, def.size.w * 0.3, 3);
+        ctx.fillStyle = "#15191d";
+        ctx.fillRect(-8, def.size.h / 2 - 1, 10, 15);
+
+        if (flash > 0) {
+          ctx.fillStyle = "#fff4a3";
+          ctx.beginPath();
+          ctx.moveTo(def.size.w * 0.52, 0);
+          ctx.lineTo(def.size.w * 0.8, -9);
+          ctx.lineTo(def.size.w * 0.72, 0);
+          ctx.lineTo(def.size.w * 0.8, 9);
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+
+      function drawBody(player) {
+        const cx = player.x + player.w / 2;
+        const top = player.y + 10;
+        const facing = player.facing;
+        const prone = player.dead ? 0 : player.proneT;
+        const grad = ctx.createLinearGradient(player.x, player.y, player.x + player.w, player.y + player.h);
+        grad.addColorStop(0, player.trim);
+        grad.addColorStop(0.25, player.color);
+        grad.addColorStop(1, player.dark);
+
+        ctx.save();
+        const pivot = {
+          x: cx,
+          y: player.y + player.h - prone * 24
+        };
+        ctx.translate(pivot.x, pivot.y);
+        ctx.rotate(player.lean + player.proneDir * (Math.PI / 2) * prone);
+        ctx.scale(1 + prone * 0.04, 1);
+        ctx.translate(-pivot.x, -pivot.y);
+        ctx.shadowColor = player.glow;
+        ctx.shadowBlur = 22;
+        roundRect(player.x, top, player.w, player.h - 8, 31);
+        ctx.fillStyle = grad;
+        ctx.fill();
+        ctx.shadowBlur = 0;
+        ctx.strokeStyle = "rgba(255,255,255,0.25)";
+        ctx.lineWidth = 3;
+        ctx.stroke();
+
+        ctx.fillStyle = "rgba(255,255,255,0.26)";
+        ctx.beginPath();
+        ctx.ellipse(cx + facing * 13, top + 28, 9, 23, -facing * 0.18, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "rgba(0,0,0,0.16)";
+        ctx.beginPath();
+        ctx.ellipse(cx - facing * 18, top + 48, 8, 27, facing * 0.15, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      function drawHead(player) {
+        const head = playerHeadCircle(player);
+        const cx = head.x;
+        const cy = head.y;
+        const faceX = Math.cos(player.visualLookAngle);
+        const faceY = Math.sin(player.visualLookAngle);
+        const facing = Math.abs(faceX) > 0.12 ? (faceX >= 0 ? 1 : -1) : player.facing;
+        const eyeBaseX = cx + facing * 7;
+        const eyeBaseY = cy - 4 + clamp(faceY * 5, -5, 5);
+        ctx.save();
+        if (player.proneT <= 0.05 || player.dead) {
+          ctx.translate(player.x + player.w / 2, player.y + player.h);
+          ctx.rotate(player.lean * 0.78);
+          ctx.translate(-(player.x + player.w / 2), -(player.y + player.h));
+        }
+        ctx.shadowColor = "rgba(0,0,0,0.34)";
+        ctx.shadowBlur = 12;
+        ctx.fillStyle = player.color;
+        ctx.beginPath();
+        ctx.arc(cx, cy, 26, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.shadowBlur = 0;
+        ctx.strokeStyle = "rgba(255,255,255,0.25)";
+        ctx.lineWidth = 3;
+        ctx.stroke();
+
+        ctx.fillStyle = "#101418";
+        ctx.beginPath();
+        ctx.arc(eyeBaseX - facing * 3, eyeBaseY, 3.7, 0, Math.PI * 2);
+        ctx.arc(eyeBaseX + facing * 8, eyeBaseY + faceY * 1.5, 3.3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = "rgba(255,255,255,0.22)";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(cx + facing * 9, cy + 5, 9, 0.18 * facing, 0.85 * facing, facing < 0);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      function drawHand(pos, player, front) {
+        ctx.save();
+        ctx.globalAlpha = 1;
+        ctx.shadowColor = "rgba(0,0,0,0.28)";
+        ctx.shadowBlur = front ? 10 : 7;
+        ctx.fillStyle = player.trim;
+        ctx.beginPath();
+        ctx.arc(pos.x, pos.y, 16, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.shadowBlur = 0;
+        ctx.strokeStyle = "rgba(255,255,255,0.26)";
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      function drawNameAndAmmo(player) {
+        const x = player.dead && player.ragdoll ? player.ragdoll.body.x : player.x + player.w / 2;
+        const y = player.dead && player.ragdoll ? Math.min(player.ragdoll.head.y, player.ragdoll.body.y) - 48 : player.y - 56;
+        ctx.save();
+        ctx.font = "700 14px Inter, system-ui, sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillStyle = "rgba(20,24,28,0.9)";
+        ctx.fillText(`${player.name} ${player.dead ? "DOWN" : Math.ceil(player.health) + " HP"}`, x, y);
+
+        ctx.font = "700 13px Inter, system-ui, sans-serif";
+        const weapon = player.weapon;
+        let text = player.dead ? "Knocked out" : "No weapon";
+        if (weapon) {
+          text = `${weapon.def.label} ${weapon.ammo}/${weapon.def.mag}`;
+          if (weapon.reloadMode === "shells") text += " reload";
+          if (weapon.reloadMode === "mag") text += " reload";
+          if (weapon.type === "rifle" && weapon.cooldown > 0) text += " bolt";
+          if (weapon.pumpTimer > 0) text += " pump";
+        }
+        const width = ctx.measureText(text).width + 18;
+        roundRect(x - width / 2, y + 8, width, 22, 7);
+        ctx.fillStyle = "rgba(12,16,20,0.72)";
+        ctx.fill();
+        ctx.fillStyle = "rgba(255,255,255,0.88)";
+        ctx.fillText(text, x, y + 24);
+        if (!player.dead) {
+          const barW = 78;
+          const hp = clamp(player.health / player.maxHealth, 0, 1);
+          roundRect(x - barW / 2, y + 35, barW, 7, 4);
+          ctx.fillStyle = "rgba(12,16,20,0.28)";
+          ctx.fill();
+          roundRect(x - barW / 2, y + 35, barW * hp, 7, 4);
+          ctx.fillStyle = hp > 0.55 ? "#36b37e" : hp > 0.25 ? "#ffb020" : "#d64b4b";
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+
+      function roundRect(x, y, w, h, r) {
+        const radius = Math.min(r, w / 2, h / 2);
+        ctx.beginPath();
+        ctx.moveTo(x + radius, y);
+        ctx.lineTo(x + w - radius, y);
+        ctx.quadraticCurveTo(x + w, y, x + w, y + radius);
+        ctx.lineTo(x + w, y + h - radius);
+        ctx.quadraticCurveTo(x + w, y + h, x + w - radius, y + h);
+        ctx.lineTo(x + radius, y + h);
+        ctx.quadraticCurveTo(x, y + h, x, y + h - radius);
+        ctx.lineTo(x, y + radius);
+        ctx.quadraticCurveTo(x, y, x + radius, y);
+        ctx.closePath();
+      }
+
+      let lastTime = performance.now();
+      let statusTimer = 0;
+
+      function frame(time) {
+        const dt = Math.min((time - lastTime) / 1000, 1 / 30);
+        lastTime = time;
+        statusTimer += dt;
+
+        if (statusTimer > 0.75) {
+          refreshGamepadStatus();
+          statusTimer = 0;
+        }
+
+        updatePickups(dt);
+        updateEnemies(dt);
+        updateZombies(dt);
+        updateBullets(dt);
+        updateImpacts(dt);
+        players.forEach((player, index) => updatePlayer(player, readInput(player, index), dt));
+        resolvePlayerCollisions();
+        resolveZombiePlayerCollisions();
+        resolveHeldWeaponCollisions();
+
+        drawArena();
+        drawPickups();
+        drawEnemies();
+        drawZombies();
+        drawBullets();
+        drawImpacts();
+        drawPlayer(players[0]);
+        drawPlayer(players[1]);
+
+        mouse.pressed = false;
+        pressedKeys.clear();
+        requestAnimationFrame(frame);
+      }
+
+      refreshGamepadStatus();
+      spawnPickupOnPlatform(platforms[1], 286 + 32, "pistol", 0);
+      spawnPickupOnPlatform(platforms[3], 1150 + 32, "shotgun", Math.PI);
+      spawnPickup();
+      requestAnimationFrame(frame);
+    })();
+  </script>
+</body>
+</html>
